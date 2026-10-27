@@ -1,0 +1,5 @@
+[mcp_servers.arcgis_pro_agent]
+command = "C:/GIS/ArcGISProAgent/runtime/node.exe"
+args = ["C:/GIS/ArcGISProAgent/app/bootstrap.mjs"]
+startup_timeout_sec = 60
+tool_timeout_sec = 180

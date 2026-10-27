@@ -1,0 +1,100 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import {fileURLToPath,pathToFileURL} from 'node:url';
+
+const ROOT=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+const output=path.join(ROOT,'work/distribution/package');
+const version='0.3.1';
+const assetIndex=process.argv.indexOf('--assets');
+if(assetIndex<0||!process.argv[assetIndex+1])throw Error('Use --assets <pristine extracted Release directory>; see BUILD.md');
+const assets=path.resolve(process.argv[assetIndex+1]);
+const {verifyIntegrity}=await import('../distribution/manager.mjs');
+await verifyIntegrity(assets);
+const assetDependencies=JSON.parse(await fs.readFile(path.join(assets,'licenses/dependencies.json'),'utf8'));
+if(assetDependencies.node!=='24.22.1'||assetDependencies.python.openpyxl!=='3.1.5'||assetDependencies.python.et_xmlfile!=='2.0.0')throw Error('Review changed runtime assets before rebuilding');
+const sha=bytes=>crypto.createHash('sha256').update(bytes).digest('hex');
+const selected=new Set();
+async function put(relative,bytes){
+  selected.add(relative);const file=path.join(output,relative);await fs.mkdir(path.dirname(file),{recursive:true});
+  try{if(sha(await fs.readFile(file))===sha(bytes))return;}catch(error){if(error.code!=='ENOENT')throw error;}
+  await fs.writeFile(file,bytes);
+}
+async function copy(source,target){await put(target,await fs.readFile(path.join(ROOT,source)));}
+async function tree(source,target){
+  for(const entry of await fs.readdir(source,{withFileTypes:true})){
+    if(entry.name==='__pycache__'||entry.name.endsWith('.pyc'))continue;
+    const origin=path.join(source,entry.name),dest=target+'/'+entry.name;
+    if(entry.isSymbolicLink())throw Error('Source link refused: '+origin);
+    if(entry.isDirectory())await tree(origin,dest);else await put(dest,await fs.readFile(origin));
+  }
+}
+await fs.mkdir(output,{recursive:true});
+await fs.mkdir(path.join(ROOT,'evidence/distribution'),{recursive:true});
+for(const relative of ['config.local.json','state','workspace']){
+  if(await fs.access(path.join(output,relative)).then(()=>true).catch(()=>false))throw Error('Build staging was used at runtime; preserve it and choose a fresh build stage');
+}
+for(const filename of ['manager.mjs','bootstrap.mjs','windows.ps1','probe-python.py','demo-template.py','README.md','THIRD_PARTY_NOTICES.md']){
+  await copy('distribution/'+filename,filename.endsWith('.md')?filename:'app/'+filename);
+}
+await put('addin/LocalProConnector.esriAddinX',await fs.readFile(path.join(assets,'addin/LocalProConnector.esriAddinX')));
+await put('runtime/node.exe',await fs.readFile(path.join(assets,'runtime/node.exe')));
+await put('licenses/node-LICENSE.txt',await fs.readFile(path.join(assets,'licenses/node-LICENSE.txt')));
+await copy('LICENSE','LICENSE');
+await copy('vendor/arcgis-pro-mcp/LICENSE','licenses/arcgis-pro-mcp-LICENSE.txt');
+for(const file of ['arcpy_worker.py','spatial.py','drillholes.py','cartography.py']){
+  if(file==='arcpy_worker.py'){
+    const source=await fs.readFile(path.join(ROOT,'src',file),'utf8');
+    const guard='    import arcpy\n';
+    if(!source.includes(guard))throw Error('Worker import boundary changed; review version guard');
+    await put('src/'+file,Buffer.from(source.replace(guard,guard+"    if arcpy.GetInstallInfo()['Version'].split('.')[:2] != ['3', '7']:\n        raise ValueError('UNSUPPORTED_PRO_VERSION: this distribution supports Pro 3.7')\n")));
+  }else await copy('src/'+file,'src/'+file);
+}
+await tree(path.join(ROOT,'src/drillhole_reuse'),'src/drillhole_reuse');
+const depsInfo=Object.fromEntries(Object.entries(assetDependencies.python).map(([name,version])=>[name,{version}]));
+for(const name of Object.keys(depsInfo)){
+ await tree(path.join(assets,'python_libs',name),'python_libs/'+name);
+ await tree(path.join(assets,'licenses',name),'licenses/'+name);
+}
+const esbuild=await import(pathToFileURL(path.join(ROOT,'node_modules/esbuild/lib/main.js')));
+const usedPackages=new Set();
+const entrypoints=['src/mcp.mjs','src/daemon.mjs','src/client.mjs','scripts/run-drillhole-workflow.mjs','scripts/confirm-business-native.mjs'];
+for(const entry of entrypoints){
+  const result=await esbuild.build({absWorkingDir:ROOT,entryPoints:[entry],outfile:path.join(output,entry),bundle:true,platform:'node',format:'esm',target:'node24',sourcemap:false,metafile:true,write:false,
+    banner:{js:"import {createRequire as __shareCreateRequire} from 'node:module'; const require=__shareCreateRequire(import.meta.url);"+(entry==='src/daemon.mjs'?"\nimport {fileURLToPath as __shareFilePath} from 'node:url'; process.env.PYTHONPATH=__shareFilePath(new URL('../python_libs',import.meta.url));":"")},
+    plugins:[{name:'portable-entrypoints',setup(build){build.onLoad({filter:/[\\/]vendor[\\/]arcgis-pro-mcp[\\/]server\.mjs$/},async args=>{
+      const source=await fs.readFile(args.path,'utf8');
+      const guard='if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url))';
+      if(!source.includes(guard))throw Error('Upstream imported-entry guard changed; review before bundling');
+      return {contents:source.replace(guard,'if (false)'),loader:'js'};
+    });build.onLoad({filter:/[\\/]src[\\/]mcp\.mjs$/},async args=>({contents:(await fs.readFile(args.path,'utf8')).replace("version: '0.3.0'","version: '"+version+"'"),loader:'js'}));}}]});
+  await put(entry,result.outputFiles[0].contents);
+  for(const input of Object.keys(result.metafile.inputs)){
+    const pieces=input.replaceAll('\\','/').split('node_modules/');
+    if(pieces.length>1){const rest=pieces.at(-1).split('/');usedPackages.add(rest[0].startsWith('@')?rest.slice(0,2).join('/'):rest[0]);}
+  }
+}
+const licenses=[];
+for(const name of [...usedPackages].sort()){
+  const folder=path.join(ROOT,'node_modules',name),metadata=JSON.parse(await fs.readFile(path.join(folder,'package.json'),'utf8'));
+  const licenseFiles=(await fs.readdir(folder)).filter(n=>/^(licen[sc]e|copying|notice)/i.test(n));
+  for(const file of licenseFiles){
+    const source=path.join(folder,file),target='licenses/npm/'+name.replaceAll('/','__')+'/'+file;
+    if((await fs.stat(source)).isDirectory())await tree(source,target);else await put(target,await fs.readFile(source));
+  }
+  licenses.push({name,version:metadata.version,license:metadata.license||'See retained notices',licenseFiles});
+}
+await put('licenses/dependencies.json',Buffer.from(JSON.stringify({node:assetDependencies.node,npm:licenses,python:Object.fromEntries(Object.entries(depsInfo).map(([name,value])=>[name,value.version]))},null,2)));
+await put('package.json',Buffer.from(JSON.stringify({name:'arcgis-pro-agent',version,private:true,type:'module',engines:{node:'>=24'}},null,2)));
+for(const [name,command] of [['安装.cmd','install'],['诊断.cmd','doctor'],['运行合成示例.cmd','demo']]){
+  const cmd='@echo off\r\nsetlocal\r\nchcp 65001 >nul\r\n"%~dp0runtime\\node.exe" "%~dp0app\\manager.mjs" '+command+' %*\r\nset "result=%ERRORLEVEL%"\r\npause\r\nexit /b %result%\r\n';
+  await put(name,Buffer.from(cmd));
+}
+const files=[];
+for(const relative of [...selected].sort()){
+  const bytes=await fs.readFile(path.join(output,relative));
+  files.push({path:relative,bytes:bytes.length,sha256:sha(bytes)});
+}
+await fs.writeFile(path.join(output,'manifest.json'),JSON.stringify({name:'ArcGIS Pro Agent',version,nativeVersion:'0.4.2',protocol:'arcgis-pro-agent/v1',platform:'win-x64',supportedPro:'3.7.x',files},null,2));
+await fs.writeFile(path.join(ROOT,'evidence/distribution/build.json'),JSON.stringify({at:new Date().toISOString(),output,version,files:files.length,bytes:files.reduce((s,f)=>s+f.bytes,0),allowlist:[...selected].sort(),excluded:['config.local.json','state/','workspace/','work/','evidence/','personal datasets/projects','host user configuration and logs'],coreSourceModified:false},null,2));
+console.log(JSON.stringify({output,version,files:files.length,logicalBytes:files.reduce((s,f)=>s+f.bytes,0)}));
