@@ -1,6 +1,6 @@
 # ArcGIS Pro Agent
 
-通过支持 MCP 的本地 Agent，用自然语言操作 ArcGIS Pro，并完成钻孔数据检查、轨迹生成和批量出图。
+通过支持 MCP 的本地 Agent，用自然语言操作 ArcGIS Pro，处理钻孔、地质模型、剖面和批量出图。
 
 本包包含 Pro 插件、连接服务和运行所需的 Node.js。安装前请先确认本机的 ArcGIS Pro 可以正常打开。
 
@@ -37,6 +37,8 @@
 
 > 按工程中的布局模板，为指定钻孔导出 PDF 和图册。
 
+> 根据已确认的岩性分层、地质接触点和建模范围，生成三维地质体素模型，并沿指定测线切出剖面。
+
 日常操作通过 ArcGIS Pro 插件和 ArcPy API 完成，不需要模拟鼠标键盘。普通网页聊天需要借助支持本机 MCP 的客户端才能连接。
 
 ## 运行示例
@@ -60,6 +62,34 @@
 开始前说明字段对应关系、投影坐标系、米制单位、方位和倾角约定。本版本的轨迹计算使用向下为负的倾角；北向或垂向约定不明确时先确认。数据检查完成后再生成成果，并为输出选择新目录。
 
 程序以当前 Windows 用户的权限运行。使用真实资料时，请保留 Agent 的工具确认，并核对工程、输入和输出路径。
+
+## 三维地质模型与剖面
+
+双击 **运行地质示例.cmd**，可以跑一遍导入、轨迹、岩性接触点、断层与不整合建模、地形裁切、三维实体和剖面图册。示例使用两孔合成资料，生成的 `atlas/section_atlas.aprx` 包含三维场景和两张可编辑剖面，`atlas/section_atlas.pdf` 是图册。
+
+模型沿用 [LoopStructural](https://github.com/Loop3D/LoopStructural) 的隐式场、断层恢复和地层切割实现。可以提供多套地层、褶皱接触点与方向观测、断层位移和不整合关系。地层按从老到新排列；断层按从新到老排列，受哪些断层影响要逐项指定。旧版单套地层 JSON 仍可使用。
+
+开始建模前，需要明确投影坐标系、米制坐标、垂向基准、建模范围、网格、各套地层的标量单位及分类区间。钻孔岩性表可以按给定的上下岩性对应关系提取接触点；资料缺口和未配置的对应关系会列入问题清单。多套地层使用接触点文件时，还须指定这些接触点属于哪套地层。
+
+可选地形输入为与模型坐标系、垂向基准一致的单波段 TIFF。程序按体素中心裁切，排除高于地形和地形缺值的格子。可选三维实体使用 [scikit-image marching cubes](https://scikit-image.org/docs/stable/api/skimage.measure.html#skimage.measure.marching_cubes)，输出 OBJ，并通过 ArcGIS 原生工具转为 multipatch；这一步需要 3D Analyst。体积表按分类体素计数计算，单位为立方米。网格和网格表面都有离散误差，结果不会换算成储量。
+
+Agent 可通过 `describe_capability` 查询 `worker.geology_model` 的输入格式。`validationPoints` 是不参与拟合的检查点，可以指定每点允许的标量误差；不合格时会在写出模型前停止。默认平滑可能压平褶皱，应结合留出观测调整，而不是只看模型是否平滑。
+
+通过 `worker.section` 可投影钻孔轨迹，通过 `worker.model_section` 可切出体素剖面，`worker.section_book` 可复用已有布局批量出图。剖面使用沿线距离和原始高程作为局部坐标，标量值保留所属地层及单位。体素剖面按最近网格采样，目前使用直线测线。
+
+程序不会补造观测、断层关系或垂向基准。观测范围之外可能外推，资料稀疏处也可能得到多种合理模型；实际地质解释仍须结合原始资料检查。
+
+## 扩展与工具箱
+
+`worker.catalog` 列出本机 ArcPy 工具，`worker.describe` 读取所选工具的真实参数，`worker.gp` 可在后台执行需要新输出的工具。处理当前地图中的选择集时，使用带图层标识的 `run_gp_generic`，避免把整个数据集当作选择集。
+
+`worker.command_catalog` 可检索本机 Pro 和默认用户插件目录中的 DAML 命令。`invoke_command` 在指定 Pro 实例中检查命令能否执行后调用。打开一个向导或面板还不代表业务处理完成，需要继续核对实际结果。普通日常操作走 API；只有缺少程序接口的交互步骤才可能需要 Agent 的界面操作能力。
+
+`worker.extensions` 可检查扩展许可状态。许可显示可用只说明查询结果，工具还取决于组件、版本和数据。例如 Data Interoperability 需要单独安装；本包不包含该组件、Arc Hydro 或 Seequent Target，也不提供这些产品的许可。
+
+对自定义 `.pyt`、`.tbx` 或 `.atbx` 工具箱，可以将已审查的副本放在本包工作目录，再让 Agent 通过 `worker.toolbox_catalog` 发现参数、通过 `worker.toolbox_run` 调用。工具箱和引用的脚本以当前 Windows 用户的权限运行，导入 Python 工具箱也可能执行代码；只使用可信来源，并把输入副本及新输出放在工作目录。
+
+对于没有专用封装的 ArcPy 流程，可以使用 `worker.script` 运行审查过的本地 Python。它与工具箱一样使用当前用户权限，不是安全沙箱，也不会连接 GUI 中的 `CURRENT` 工程。工具目录与通用调用入口覆盖面较广，仍需逐次检查具体数据、许可和输出；本包没有逐项验收 ArcGIS 的全部工具和所有第三方扩展。
 
 ## 诊断
 
@@ -92,4 +122,4 @@
 
 卸载前保存工程并关闭 Pro，在 Pro 的 Add-In Manager 中删除本插件；确认 Agent 中的 MCP 条目属于本安装后，再通过该 Agent 移除连接。
 
-安装后生成的 `workspace/`、`state/` 和 `config.local.json` 属于本机资料。分享软件时请使用原始 ZIP。第三方许可和来源见 `THIRD_PARTY_NOTICES.md` 与 `licenses/`。
+安装后生成的 `workspace/`、`state/` 和 `config.local.json` 属于本机资料。分享软件时请使用原始 ZIP。第三方许可和来源见 `THIRD_PARTY_NOTICES.md` 与 `licenses/`，已执行的验证范围见 `VALIDATION.md`。

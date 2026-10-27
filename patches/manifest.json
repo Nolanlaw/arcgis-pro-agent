@@ -1,0 +1,9 @@
+{
+  "dependency": "LoopStructural",
+  "version": "1.9.0",
+  "file": "python_libs/LoopStructural/modelling/features/_geological_feature.py",
+  "upstreamSha256": "cf516c6b2523d780b8cd75213c073efed2c900cba0182de6e35ad9a9ed958e4e",
+  "patchedSha256": "c3fc2e6fa1151984c5852e44edc36269ec6dac3daef609c5f3fcf373940c87be",
+  "patch": "LoopStructural-1.9.0-fault-gradient.patch",
+  "reason": "Keep Nx3 gradient output separate from Nx4 fault-side samples in evaluate_gradient."
+}

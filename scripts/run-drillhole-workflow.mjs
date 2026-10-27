@@ -7,9 +7,9 @@ import {StdioClientTransport} from '@modelcontextprotocol/client/stdio';
 import {ROOT} from '../src/client.mjs';
 
 const configFile=path.resolve(process.argv[2]);
-const through=process.argv[3]??'batch';
 const config=JSON.parse(await fs.readFile(configFile,'utf8'));
-if(!/^[a-zA-Z0-9_-]+$/.test(config.id)||!['intake','trace','batch'].includes(through))throw Error('Valid recipe ID and stage required');
+const through=process.argv[3]??(config.geology?'geology':'batch');
+if(!/^[a-zA-Z0-9_-]+$/.test(config.id)||!['intake','trace','batch','geology'].includes(through))throw Error('Valid recipe ID and stage required');
 const hash=crypto.createHash('sha256').update(JSON.stringify(config)).digest('hex');
 const directory=path.join(ROOT,'state','workflows');await fs.mkdir(directory,{recursive:true});
 const recordFile=path.join(directory,config.id+'.json');
@@ -37,7 +37,13 @@ try{
  await client.connect(transport);
  await run('intake','worker.drillhole_intake',config.intake);
  if(through!=='intake')await run('trace','worker.drillhole_trace',{receiptPath:path.join(config.intake.outputPath,'intake_receipt.json'),...config.trace});
- if(through==='batch')await run('batch','worker.batch_layout',{geometryPath:path.join(config.trace.outputPath,'geometry.json'),...config.batch});
- record.reachedStage=through;record.status=through==='batch'?'EXECUTED_VISUAL_REVIEW_REQUIRED':'STAGE_COMPLETED';
+ if(['batch','geology'].includes(through)&&config.batch)await run('batch','worker.batch_layout',{geometryPath:path.join(config.trace.outputPath,'geometry.json'),...config.batch});
+ if(through==='geology'){
+  if(!config.contacts||!config.geology||!config.sectionBook)throw Error('Geology recipe requires contacts, geology and sectionBook');
+  await run('contacts','worker.contacts',{geometryPath:path.join(config.trace.outputPath,'geometry.json'),...config.contacts});
+  await run('model','worker.geology_model',{contactsPath:path.join(config.contacts.outputPath,'contacts.json'),...config.geology});
+  await run('sections','worker.section_book',{modelPath:path.join(config.geology.outputPath,'model.json'),geometryPath:path.join(config.trace.outputPath,'geometry.json'),...config.sectionBook});
+ }
+ record.reachedStage=through;record.status=['batch','geology'].includes(through)?'EXECUTED_VISUAL_REVIEW_REQUIRED':'STAGE_COMPLETED';
 }catch(e){record.failure=e.message;record.status='REQUIRES_RECONCILIATION';console.error(e.message);process.exitCode=1;}
 finally{record.stderr=stderr;await save();await client.close();console.log(JSON.stringify({recordFile,status:record.status}));}

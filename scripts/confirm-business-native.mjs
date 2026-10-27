@@ -10,7 +10,7 @@ const manifest=JSON.parse(await fs.readFile(manifestFile,'utf8'));
 const context=await rpc('inspect_context',{processId});
 assert.equal(path.resolve(context.state.projectPath).toLowerCase(),path.resolve(manifest.project).toLowerCase(),'Explicit owned project required');
 const instance=context.state.instanceHandle;
-const prefix='business-native-'+crypto.createHash('sha256').update(manifest.project+instance).digest('hex').slice(0,20);
+const prefix='business-native-'+crypto.createHash('sha256').update(manifest.project+instance+manifest.scene.name).digest('hex').slice(0,20);
 const scope='Complete the authorized generated drillhole scene in this exact task-owned project; display/camera/export/save only, no original data changes.';
 const record={processId,instance,project:manifest.project,jobs:[],observedBefore:context.state.camera?await bridge(processId,{action:'get_camera'}):null};
 async function perform(id,args,label){

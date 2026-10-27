@@ -147,7 +147,7 @@ function parseArguments(argv) {
 }
 async function main() {
   const command=process.argv[2]||'doctor',options=parseArguments(process.argv.slice(3));
-  if(!['install','doctor','demo','shutdown'].includes(command))throw Error('Choose install, doctor, demo or shutdown');
+  if(!['install','doctor','demo','geology-demo','shutdown'].includes(command))throw Error('Choose install, doctor, demo, geology-demo or shutdown');
   console.error('正在检查软件包完整性、ArcGIS Pro 路径和 ArcPy 环境…');
   const integrity=await verifyIntegrity(ROOT);
   const configuration=await configure(ROOT,options);
@@ -161,14 +161,14 @@ async function main() {
     await fs.writeFile(path.join(ROOT,'state/installation.json'),JSON.stringify(receipt,null,2));
     console.log(JSON.stringify(receipt,null,2));return;
   }
-  if(command==='demo'){
-    const output=path.join(ROOT,'workspace','demo-'+Date.now());
+  if(command==='demo'||command==='geology-demo'){
+    const geology=command==='geology-demo',output=path.join(ROOT,'workspace',(geology?'geology-demo-':'demo-')+Date.now());
     await fs.mkdir(output,{recursive:true});
-    const generated=await exec(configuration.proPython,['-u',path.join(ROOT,'app/demo-template.py'),ROOT,output],{windowsHide:true,encoding:'utf8',env:{...process.env,PYTHONIOENCODING:'utf-8'},maxBuffer:1024*1024});
+    const generated=await exec(configuration.proPython,['-u',path.join(ROOT,'app',geology?'demo-geology.py':'demo-template.py'),ROOT,output],{windowsHide:true,encoding:'utf8',env:{...process.env,PYTHONIOENCODING:'utf-8'},maxBuffer:1024*1024});
     await fs.writeFile(path.join(output,'prepare.log'),generated.stdout+'\n'+generated.stderr);
     const result=await exec(configuration.node,[path.join(ROOT,'scripts/run-drillhole-workflow.mjs'),path.join(output,'recipe.json')],{windowsHide:true,encoding:'utf8',maxBuffer:2*1024*1024});
     await fs.writeFile(path.join(output,'workflow.log'),result.stdout+'\n'+result.stderr);
-    console.log(JSON.stringify({status:'executed_visual_review_required',output,project:path.join(output,'atlas/drillhole_atlas.aprx'),book:path.join(output,'atlas/drillhole_atlas.pdf')}));return;
+    console.log(JSON.stringify({status:'executed_visual_review_required',output,project:path.join(output,'atlas',geology?'section_atlas.aprx':'drillhole_atlas.aprx'),book:path.join(output,'atlas',geology?'section_atlas.pdf':'drillhole_atlas.pdf')}));return;
   }
   const {rpc}=await import(pathToFileURL(path.join(ROOT,'src/client.mjs')));
   if(command==='shutdown'){console.log(JSON.stringify(await rpc('shutdown',{}, {start:false})));return;}

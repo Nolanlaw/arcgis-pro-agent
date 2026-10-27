@@ -24,24 +24,63 @@ const extras = {
   open_gp_tool: 'Open an installed GP in the native docked tool pane with explicit parameters, then use actual UI. Opening is unverified; read get_ui_result and independent data afterward.',
   get_ui_result: 'Read callback state/messages for one native tool-pane operation using uiOperationKey.',
   'worker.catalog': 'Enumerate installed ArcPy tools and environments; does not access CURRENT.',
+  'worker.command_catalog': 'Search installed Pro DAML command IDs. Execute available commands through live invoke_command; discovery alone does not prove execution.',
+  'worker.gp': 'Execute an installed ArcPy ListTools tool against staged file arguments and a new output without a live Pro window. Describe real parameters first; same-user process, not a sandbox.',
+  'worker.extensions': 'Report ArcGIS extension license availability; availability is not proof a tool ran successfully.',
   'worker.describe': 'Read real installed GP parameter metadata.',
   'worker.verify': 'Independently read dataset counts, CRS, fields and requested checks.',
   'worker.reproject': 'Project explicit frozen file inputs using installed ArcPy; reject unknown CRS, missing vertical frame, or missing/unavailable datum transformation. New output only.',
   'worker.geometry_audit': 'Read CheckGeometry and input/output counts for an explicitly one-output-per-input workflow; report skipped IDs/counts and partial results without repairing source data.',
   'worker.drillhole_intake': 'Import and validate CSV/XLSX collar/survey and optional lithology/assay with explicit mapping and units. Persist source-linked issues and normalized copies; invalid data cannot enter the geometry workflow.',
   'worker.drillhole_trace': 'Generate new Z/M minimum-curvature drillhole and interval geometries from a hash-bound admitted intake. Explicit end policy, metre CRS, source north reference and vertical limits are retained.',
+  'worker.section': 'Project staged drillhole traces and intervals into a finite-width vertical section; preserves world geometry, offsets, measured depths and source attributes.',
+  'worker.contacts': 'Extract only explicitly mapped, consecutive lithology contacts from staged measured drillhole intervals; retain gaps and unmapped transitions as issues.',
+  'worker.geology_model': 'Build bounded explicit structural geology: observed folds, faults, multiple series and unconformities; export voxels, optional terrain-clipped multipatches and voxel volumes.',
+  'worker.model_section': 'Slice a staged voxel geology model along a straight baseline into section-coordinate classified polygons.',
+  'worker.section_book': 'Reuse a saved layout template to create multiple geological sections with classified units, editable maps, PDF/PNG pages and a PDF atlas. Source template is never saved.',
+  'worker.toolbox_catalog': 'Import a reviewed, project-local toolbox and discover its tools and parameters. Importing Python toolboxes executes their code as the current user.',
+  'worker.toolbox_run': 'Run one discovered tool from a reviewed project-local toolbox against staged arguments and a new output. Same-user execution, not a sandbox.',
   'worker.batch_layout': 'Copy an existing saved APRX/template, add admitted drillhole data, generate persistent per-page maps/layouts and batch PDF/PNG/book/manifest. Source project is never saved; independent visual review remains required.',
   'worker.script': 'Execute a project-local reviewed Python file in installed ArcPy. Same-user process, NOT a security sandbox; no CURRENT or concurrent save of a GUI-open APRX.',
 };
 const extraSchemas = {
-  'worker.drillhole_intake': z.strictObject({paths:z.record(z.enum(['collar','survey','lithology','assay']),z.string()).optional(),workbook:z.string().optional(),mapping:z.record(z.string(),z.record(z.string(),z.string())).optional(),outputPath:z.string(),wkid:z.number().int().positive(),units:z.enum(['m','ft']),dipConvention:z.enum(['SURPAC_STANDARD','POSITIVE_DOWN']),northReference:z.enum(['GRID_NORTH','SOURCE_NORTH_UNCONFIRMED']),verticalDatum:z.string().default('UNKNOWN'),sourceLabel:z.string().min(1).max(200).default('User-provided drillhole inputs'),analyteUnits:z.record(z.string(),z.string()).optional()}).refine(a=>!!a.paths!==!!a.workbook,{message:'Supply either paths or workbook'}),
+  'worker.section_book':z.strictObject({modelPath:z.string().min(1),geometryPath:z.string().min(1).optional(),projectPath:z.string().min(1),layoutName:z.string().min(1),mapFrameName:z.string().min(1),outputPath:z.string().min(1),dpi:z.number().int().min(72).max(600).default(160),pages:z.array(z.strictObject({id:z.string().regex(/^[A-Za-z0-9_-]+$/),start:z.tuple([z.number().finite(),z.number().finite()]),end:z.tuple([z.number().finite(),z.number().finite()]),samples:z.number().int().min(1).max(5000).default(100),texts:z.record(z.string(),z.string()).default({})})).min(1).max(100)}),
+  'worker.command_catalog':z.strictObject({query:z.string().max(200).default(''),limit:z.number().int().min(1).max(200).default(100)}),
+  'worker.gp':z.strictObject({tool:z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/),parameters:z.array(z.union([z.string(),z.number().finite(),z.boolean(),z.null()])).max(256),outputPath:z.string().min(1),resources:z.array(z.string()).optional()}),
+  'worker.extensions': z.strictObject({}),
+  'worker.drillhole_intake': z.strictObject({paths:z.partialRecord(z.enum(['collar','survey','lithology','assay']),z.string()).optional(),workbook:z.string().optional(),mapping:z.record(z.string(),z.record(z.string(),z.string())).optional(),outputPath:z.string(),wkid:z.number().int().positive(),units:z.enum(['m','ft']),dipConvention:z.enum(['SURPAC_STANDARD','POSITIVE_DOWN']),northReference:z.enum(['GRID_NORTH','SOURCE_NORTH_UNCONFIRMED']),verticalDatum:z.string().default('UNKNOWN'),sourceLabel:z.string().min(1).max(200).default('User-provided drillhole inputs'),analyteUnits:z.record(z.string(),z.string()).optional()}).refine(a=>!!a.paths!==!!a.workbook,{message:'Supply either paths or workbook'}),
   'worker.drillhole_trace': z.strictObject({receiptPath:z.string(),outputPath:z.string(),step:z.number().positive().default(5),endPolicy:z.enum(['reject','hold_last','extend_arc']).default('reject')}),
+  'worker.section': z.strictObject({geometryPath:z.string().min(1),outputPath:z.string().min(1),start:z.tuple([z.number().finite(),z.number().finite()]),end:z.tuple([z.number().finite(),z.number().finite()]),halfWidth:z.number().finite().positive()}),
+  'worker.contacts': z.strictObject({geometryPath:z.string().min(1),outputPath:z.string().min(1),rules:z.array(z.strictObject({above:z.string().min(1),below:z.string().min(1),value:z.number().finite()})).min(1)}),
+  'worker.geology_model': z.strictObject({modelPath:z.string().min(1),contactsPath:z.string().min(1).optional(),outputPath:z.string().min(1)}),
+  'worker.model_section': z.strictObject({modelPath:z.string().min(1),outputPath:z.string().min(1),start:z.tuple([z.number().finite(),z.number().finite()]),end:z.tuple([z.number().finite(),z.number().finite()]),samples:z.number().int().min(1).max(5000)}),
+  'worker.toolbox_catalog': z.strictObject({toolboxPath:z.string().min(1)}),
+  'worker.toolbox_run': z.strictObject({toolboxPath:z.string().min(1),tool:z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/),parameters:z.array(z.union([z.string(),z.number(),z.boolean(),z.null()])).max(128),outputPath:z.string().min(1)}),
   'worker.batch_layout': z.strictObject({projectPath:z.string(),geometryPath:z.string(),layoutName:z.string(),mapFrameName:z.string(),outputPath:z.string(),pageWidth:z.number().positive().default(42),pageHeight:z.number().positive().default(29.7),dpi:z.number().int().min(72).max(600).default(160),pages:z.array(z.strictObject({id:z.string().regex(/^[a-zA-Z0-9_-]+$/),holeIds:z.array(z.string()).optional(),texts:z.record(z.string(),z.string()).default({})})).min(1).max(100)}),
   save_project_as: z.strictObject({processId:z.number().int().positive(),outputPath:z.string().min(1),confirmEntireProject:z.literal(true)}),
   open_gp_tool: z.strictObject({processId:z.number().int().positive(),toolName:z.string().min(1),parameters:z.array(z.unknown()).max(256),targetLayerUris:z.array(z.string()).optional()}),
   get_ui_result: z.strictObject({processId:z.number().int().positive(),uiOperationKey:z.string().min(1)}),
   'worker.reproject': z.strictObject({inputPath:z.string().min(1),outputPath:z.string().min(1),outputWkid:z.number().int().positive().optional(),outputVerticalWkid:z.number().int().positive().optional(),outputWkt:z.string().optional(),vertical:z.boolean().default(false),transformation:z.string().optional(),resources:z.array(z.string()).optional()}).refine(a=>a.outputWkid||a.outputWkt,{message:'An explicit outputWkid or outputWkt is required'}),
   'worker.geometry_audit': z.strictObject({inputPath:z.string().min(1),resultPath:z.string().min(1),reportPath:z.string().min(1),oneOutputPerFeature:z.boolean().default(false),resources:z.array(z.string()).optional()}),
+};
+const geologyModelFile = {
+  note: 'Synthetic format example only. Create a reviewed UTF-8 JSON file inside the project; replace every example with explicit user-supplied geological data. Values within the domain can extrapolate beyond observations.',
+  fields: {wkid:'Projected metre CRS WKID',units:'m',scalarUnit:'Unit of contact scalar values, e.g. m or 1',verticalDatum:'Explicit vertical reference or UNKNOWN',bounds:'[[xmin,ymin,zmin],[xmax,ymax,zmax]]',grid:'[nx,ny,nz], 2–200 per axis, at most 2 million cells',contacts:'At least four total in-domain {x,y,z,value} observations and at least two distinct values, including optional contactsPath',orientations:'Optional in-domain [{x,y,z,nx,ny,nz}] nonzero normals',classes:'Non-overlapping half-open intervals [{id,name,min,max}]',nelements:'Optional FDI resolution, integer 1000–100000; defaults to 5000'},
+  example: {wkid:26909,units:'m',scalarUnit:'m',verticalDatum:'SYNTHETIC',bounds:[[500000,7000000,0],[500100,7000100,100]],grid:[10,10,10],nelements:5000,
+    contacts:[20,80].flatMap(z=>[20,80].flatMap(x=>[20,80].map(y=>({x:500000+x,y:7000000+y,z,value:z})))),
+    classes:[{id:1,name:'lower',min:0,max:50},{id:2,name:'upper',min:50,max:100}]},
+  contactsPath:'Optional output contacts.json from worker.contacts; CRS, units and vertical datum must match the model file.'
+};
+geologyModelFile.structuralFields={
+  series:'Alternative to top-level contacts/classes: oldest-first [{name,scalarUnit,contacts,orientations?,classes,faults,unconformity?,interpolation?}]. Unit IDs must be globally unique. Explicit faults:[] means unaffected.',
+  faults:'Youngest-first [{name,center:[x,y,z],normal:[nx,ny,nz],slip:[sx,sy,sz],axes:[major,minor,intermediate],displacement,profile,surfacePoints:[{x,y,z}],affectedBy:[]}]. Normal and slip must be orthogonal; affectedBy references previously defined younger faults.',
+  displacement:'World metres. constant_hanging_wall restores the positive-normal side along the slip vector by the given displacement. BaseFault and BaseFault3D use the installed LoopStructural taper profiles.',
+  unconformity:'On a series: {kind:"erosional"|"onlap",value:<explicit scalar>}; uses LoopStructural chronology and masks.',
+  interpolation:'Per-series {regularisation:0.001..100}; defaults to library value 1. Tune against withheld observations; stronger smoothing can suppress folds.',
+  terrain:'Optional {path:<staged georeferenced single-band TIFF>,units:"m",verticalDatum:<same model datum>,nodataPolicy:"exclude"}. Samples voxel centres; excludes above-terrain and missing cells. No implicit reprojection.',
+  meshes:'Optional boolean. Reuse scikit-image marching cubes on classified voxels, export world XYZ OBJ and native multipatch features. Requires 3D Analyst for import. Volumes are voxel approximations in m3, no resources inferred.',
+  contactSeries:'Required series name when contactsPath is supplied with a multi-series model. Per-series scalar units remain separate in NetCDF and sections.',
+  validationPoints:'Optional per-series [{x,y,z,value,tolerance}]. Never used for fitting. Failed or masked withheld values reject model output before file creation.'
 };
 
 export class Engine {
@@ -95,7 +134,7 @@ export class Engine {
   }
   async describe(id) {
     if (nativeDefinitions.has(id)) { const d = nativeDefinitions.get(id); return { id, description: d[2], schema: z.toJSONSchema(inputSchema(id, d[3])), readOnly: d[4], recovery: this.recovery(id) }; }
-    if (id in extras) return { id, description: extras[id], ...(extraSchemas[id] ? {schema:z.toJSONSchema(extraSchemas[id])}:{}), recovery: this.recovery(id), scope: id.startsWith('worker.') ? 'Explicit file inputs; no live CURRENT state.' : 'Explicit process + expected native context.' };
+    if (id in extras) return { id, description: extras[id], ...(extraSchemas[id] ? {schema:z.toJSONSchema(extraSchemas[id])}:{}), ...(id === 'worker.geology_model' ? {modelFile:geologyModelFile}:{}), recovery: this.recovery(id), scope: id.startsWith('worker.') ? 'Explicit file inputs; no live CURRENT state.' : 'Explicit process + expected native context.' };
     throw new Error('Unknown capability; search actual runtime catalog first');
   }
   recovery(id) {
@@ -110,11 +149,17 @@ export class Engine {
     if (nativeDefinitions.has(capabilityId)) args = inputSchema(capabilityId, nativeDefinitions.get(capabilityId)[3]).parse(args);
     else if (extraSchemas[capabilityId]) args = extraSchemas[capabilityId].parse(args);
     args = structuredClone(args);
-    if (['worker.drillhole_intake','worker.drillhole_trace','worker.batch_layout'].includes(capabilityId)) {
-      let files = capabilityId === 'worker.drillhole_intake' ? Object.values(args.paths ?? {workbook:args.workbook}) : capabilityId === 'worker.drillhole_trace' ? [args.receiptPath] : [args.projectPath,args.geometryPath];
+    if (['worker.drillhole_intake','worker.drillhole_trace','worker.batch_layout','worker.section_book','worker.section','worker.contacts','worker.geology_model','worker.model_section','worker.toolbox_catalog','worker.toolbox_run'].includes(capabilityId)) {
+      let files = capabilityId === 'worker.drillhole_intake' ? Object.values(args.paths ?? {workbook:args.workbook}) : capabilityId === 'worker.drillhole_trace' ? [args.receiptPath] : ['worker.section','worker.contacts'].includes(capabilityId) ? [args.geometryPath] : ['worker.geology_model','worker.model_section'].includes(capabilityId) ? [args.modelPath] : ['worker.toolbox_catalog','worker.toolbox_run'].includes(capabilityId) ? [args.toolboxPath] : [args.projectPath,args.geometryPath];
+      if (capabilityId === 'worker.section_book') files=[args.projectPath,args.modelPath,...(args.geometryPath?[args.geometryPath]:[])];
       if (capabilityId === 'worker.drillhole_trace') {
         const receipt = JSON.parse(await fs.readFile(args.receiptPath,'utf8'));
         files.push(...Object.values(receipt.normalized_outputs ?? {}).map(p=>path.resolve(this.root,p)));
+      }
+      if (capabilityId === 'worker.geology_model' && args.contactsPath) files.push(args.contactsPath);
+      if (capabilityId === 'worker.geology_model') {
+        const model = JSON.parse(await fs.readFile(args.modelPath,'utf8'));
+        if (model.terrain) files.push(path.resolve(this.root,model.terrain.path));
       }
       args.inputDigests = [];
       for (const file of [...new Set(files)]) {
@@ -123,7 +168,22 @@ export class Engine {
         args.inputDigests.push({path:resolved,sha256:crypto.createHash('sha256').update(await fs.readFile(resolved)).digest('hex')});
       }
     }
+    if (['worker.toolbox_catalog','worker.toolbox_run'].includes(capabilityId)) {
+      if (!['.pyt','.tbx','.atbx'].includes(path.extname(args.toolboxPath).toLowerCase())) throw new Error('Reviewed toolbox must be a staged .pyt, .tbx or .atbx file');
+      if (capabilityId === 'worker.toolbox_run') {
+        if (!args.parameters.some(p => typeof p === 'string' && path.resolve(p) === path.resolve(args.outputPath))) throw new Error('Declared outputPath must occur in toolbox parameters');
+        if (args.parameters.some(p => typeof p === 'string' && path.isAbsolute(p) && !this.inside(p))) throw new Error('Stage absolute file arguments inside this project');
+      }
+    }
     if (capabilityId === 'run_geoprocessing' && args.tool === 'project') throw new Error('USE_CHECKED_REPROJECT: freeze the intended scope with CopyFeatures, then use worker.reproject with explicit CRS and transformation');
+    if (capabilityId === 'worker.gp') {
+      if (/^Project_management$/i.test(args.tool)) throw new Error('USE_CHECKED_REPROJECT: use worker.reproject with explicit datum handling');
+      if (!args.parameters.some(p=>typeof p==='string'&&path.resolve(p)===path.resolve(args.outputPath))) throw new Error('Declared outputPath must occur in GP parameters');
+      for (const value of args.parameters.filter(p=>typeof p==='string')) for (const part of value.split(';')) {
+        const file=part.trim().replace(/^["']|["']$/g,'');
+        if (/[a-z]:[\\/]|^\\\\/i.test(file) && !this.inside(file)) throw new Error('Stage absolute file arguments inside this project');
+      }
+    }
     let context = null;
     if (!capabilityId.startsWith('worker.')) {
       context = await this.context({ ...args, contextPurpose: capabilityId });

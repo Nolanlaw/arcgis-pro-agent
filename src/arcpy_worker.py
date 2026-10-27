@@ -22,22 +22,84 @@ try:
         result["install"] = arcpy.GetInstallInfo()
         result["tools"] = sorted(arcpy.ListTools())
         result["environments"] = arcpy.ListEnvironments()
+    elif mode in ('gp','command_catalog'):
+        from runtime_tools import run_gp, command_catalog
+        result.update(run_gp(arcpy,request_path.parents[2],request) if mode=='gp' else command_catalog(arcpy,request.get('query',''),request.get('limit',100)))
+    elif mode == "extensions":
+        codes = ("3D", "Aeronautical", "Airports", "ArcScan", "Bathymetry", "BusinessPrem", "DataReviewer", "DataInteroperability", "Defense", "Foundation", "GeoStats", "Indoors", "ImageAnalyst", "JTX", "LocationReferencing", "LocateXT", "Nautical", "Network", "Publisher", "Schematics", "SMPAsiaPacific", "SMPEurope", "SMPJapan", "SMPLatinAmerica", "SMPMiddleEastAfrica", "SMPNorthAmerica", "Spatial", "Tracking")
+        result["extensions"] = []
+        for code in codes:
+            try:
+                status = arcpy.CheckExtension(code)
+                result["extensions"].append({"code": code, "status": status if status in ("Available", "Unavailable", "NotLicensed", "Failed") else "Unrecognized", **({"detail": status} if status not in ("Available", "Unavailable", "NotLicensed", "Failed") else {})})
+            except Exception as exc:
+                result["extensions"].append({"code": code, "status": "CheckFailed", "error": str(exc)})
+        result["note"] = "License status only; real tools must be tested separately."
     elif mode == "describe":
         result["tool"] = request["tool"]
         result["parameters"] = [{"index": i, "name": p.name, "label": p.displayName, "datatype": str(p.datatype),
             "direction": p.direction, "required": p.parameterType, "multivalue": p.multiValue,
             "default": p.valueAsText, "dependencies": list(p.parameterDependencies or []),
             "filter": {"type": p.filter.type, "values": list(p.filter.list or [])} if p.filter is not None else None} for i, p in enumerate(arcpy.GetParameterInfo(request["tool"]))]
+    elif mode in ("toolbox_catalog", "toolbox_run"):
+        from drillholes import sha
+        root = request_path.parents[2]
+        toolbox = Path(request["toolboxPath"]).resolve()
+        if not toolbox.is_relative_to(root) or toolbox.suffix.lower() not in ('.pyt', '.tbx', '.atbx'):
+            raise ValueError('Toolbox must be a staged project-local file')
+        if not request.get('inputDigests') or sha(toolbox) != request['inputDigests'][0]['sha256']:
+            raise ValueError('SOURCE_DRIFT: reviewed toolbox changed')
+        module = arcpy.ImportToolbox(str(toolbox), 'geoagentcustom')
+        names = list(module.__all__)
+        if mode == 'toolbox_catalog':
+            descriptions = []
+            for name in names:
+                try:
+                    params = arcpy.GetParameterInfo(f'{name}_geoagentcustom')
+                    descriptions.append({'name': name, 'parameters': [{'name':p.name,'label':p.displayName,'datatype':str(p.datatype),'direction':p.direction,'required':p.parameterType} for p in params]})
+                except Exception as exc:
+                    descriptions.append({'name':name,'metadataError':str(exc)})
+            result['tools'] = descriptions
+            result['note'] = 'Toolbox import can execute code as the current user; review toolbox and dependencies. Discovery is not an execution test.'
+        else:
+            name = request['tool']
+            if name not in names:
+                raise ValueError('Tool was not present in the imported toolbox')
+            output = Path(request['outputPath']).resolve()
+            if not output.is_relative_to(root) or output.exists() or arcpy.Exists(str(output)):
+                raise ValueError('Toolbox output must be a new staged dataset')
+            gp_result = getattr(module, name)(*request['parameters'])
+            if not output.exists() and not arcpy.Exists(str(output)):
+                raise ValueError('Tool returned without creating the declared output')
+            result['tool'] = name
+            result['outputs'] = [str(output)]
+            result['toolMessages'] = gp_result.getMessages() if hasattr(gp_result,'getMessages') else ''
+            result['note'] = 'Output exists; independently verify content. Reviewed toolbox code is not sandboxed.'
     elif mode in ("reproject", "geometry_audit"):
         from spatial import reproject_checked, geometry_audit
         result.update(reproject_checked(arcpy, request) if mode == "reproject" else geometry_audit(arcpy, request))
-    elif mode in ("drillhole_intake", "drillhole_trace", "batch_layout"):
+    elif mode in ("drillhole_intake", "drillhole_trace", "batch_layout", "section_book", "section", "contacts", "geology_model", "model_section"):
         from drillholes import intake_package, generate_geometry, sha
         for frozen in request.get("inputDigests", []):
             if sha(frozen["path"]) != frozen["sha256"]:
                 raise ValueError("SOURCE_DRIFT: prepared input changed before the worker read")
         root = request_path.parents[2]
-        if mode == "batch_layout":
+        if mode == "section_book":
+            from cartography import section_book
+            result.update(section_book(arcpy,root,request))
+        elif mode == "contacts":
+            from contacts import build_contacts
+            result.update(build_contacts(arcpy, root, request))
+        elif mode == "model_section":
+            from model_section import build_model_section
+            result.update(build_model_section(arcpy, root, request))
+        elif mode == "geology_model":
+            from geology import build_model
+            result.update(build_model(arcpy, root, request))
+        elif mode == "section":
+            from sections import build_section
+            result.update(build_section(arcpy, root, request))
+        elif mode == "batch_layout":
             from cartography import batch_layout
             result.update(batch_layout(arcpy, root, request))
         else:

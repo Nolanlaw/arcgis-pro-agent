@@ -2,10 +2,14 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {fileURLToPath,pathToFileURL} from 'node:url';
+import {createRequire} from 'node:module';
 
 const ROOT=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const output=path.join(ROOT,'work/distribution/package');
-const version='0.3.1';
+const version='0.5.0';
+const require=createRequire(import.meta.url);
+const esbuildPath=require.resolve('esbuild');
+const nodeModules=path.resolve(path.dirname(esbuildPath),'../..');
 const assetIndex=process.argv.indexOf('--assets');
 if(assetIndex<0||!process.argv[assetIndex+1])throw Error('Use --assets <pristine extracted Release directory>; see BUILD.md');
 const assets=path.resolve(process.argv[assetIndex+1]);
@@ -34,15 +38,16 @@ await fs.mkdir(path.join(ROOT,'evidence/distribution'),{recursive:true});
 for(const relative of ['config.local.json','state','workspace']){
   if(await fs.access(path.join(output,relative)).then(()=>true).catch(()=>false))throw Error('Build staging was used at runtime; preserve it and choose a fresh build stage');
 }
-for(const filename of ['manager.mjs','bootstrap.mjs','windows.ps1','probe-python.py','demo-template.py','README.md','THIRD_PARTY_NOTICES.md']){
+for(const filename of ['manager.mjs','bootstrap.mjs','windows.ps1','probe-python.py','demo-template.py','demo-geology.py','README.md','THIRD_PARTY_NOTICES.md']){
   await copy('distribution/'+filename,filename.endsWith('.md')?filename:'app/'+filename);
 }
 await put('addin/LocalProConnector.esriAddinX',await fs.readFile(path.join(assets,'addin/LocalProConnector.esriAddinX')));
 await put('runtime/node.exe',await fs.readFile(path.join(assets,'runtime/node.exe')));
 await put('licenses/node-LICENSE.txt',await fs.readFile(path.join(assets,'licenses/node-LICENSE.txt')));
 await copy('LICENSE','LICENSE');
+await copy('VALIDATION.md','VALIDATION.md');
 await copy('vendor/arcgis-pro-mcp/LICENSE','licenses/arcgis-pro-mcp-LICENSE.txt');
-for(const file of ['arcpy_worker.py','spatial.py','drillholes.py','cartography.py']){
+for(const file of ['arcpy_worker.py','spatial.py','drillholes.py','cartography.py','sections.py','contacts.py','geology.py','structural_model.py','model_products.py','runtime_tools.py','model_section.py']){
   if(file==='arcpy_worker.py'){
     const source=await fs.readFile(path.join(ROOT,'src',file),'utf8');
     const guard='    import arcpy\n';
@@ -51,12 +56,31 @@ for(const file of ['arcpy_worker.py','spatial.py','drillholes.py','cartography.p
   }else await copy('src/'+file,'src/'+file);
 }
 await tree(path.join(ROOT,'src/drillhole_reuse'),'src/drillhole_reuse');
-const depsInfo=Object.fromEntries(Object.entries(assetDependencies.python).map(([name,version])=>[name,{version}]));
+const depsInfo=Object.fromEntries(['openpyxl','et_xmlfile'].map(name=>[name,{version:assetDependencies.python[name]}]));
 for(const name of Object.keys(depsInfo)){
  await tree(path.join(assets,'python_libs',name),'python_libs/'+name);
  await tree(path.join(assets,'licenses',name),'licenses/'+name);
 }
-const esbuild=await import(pathToFileURL(path.join(ROOT,'node_modules/esbuild/lib/main.js')));
+const geologyDependencies={};
+const pythonSource=await fs.access(path.join(ROOT,'python_libs/LoopStructural')).then(()=>path.join(ROOT,'python_libs')).catch(()=>path.join(assets,'python_libs'));
+for(const entry of await fs.readdir(pythonSource,{withFileTypes:true})){
+ if(entry.name==='bin'||entry.name==='__pycache__'||entry.name.endsWith('.pyc'))continue;
+ const source=path.join(pythonSource,entry.name),target='python_libs/'+entry.name;
+ if(entry.isSymbolicLink())throw Error('Python dependency link refused: '+source);
+ if(entry.isDirectory())await tree(source,target);else await put(target,await fs.readFile(source));
+ if(entry.isDirectory()&&entry.name.endsWith('.dist-info')){
+  const metadata=await fs.readFile(path.join(source,'METADATA'),'utf8');
+  const name=metadata.match(/^Name:\s*(.+)$/m)?.[1]?.trim(),release=metadata.match(/^Version:\s*(.+)$/m)?.[1]?.trim();
+  if(!name||!release)throw Error('Incomplete Python distribution metadata: '+entry.name);
+  geologyDependencies[name]=release;
+ }
+}
+if(geologyDependencies.LoopStructural!=='1.9.0')throw Error('Review the pinned LoopStructural dependency before building');
+const localPatch=JSON.parse(await fs.readFile(path.join(ROOT,'patches/manifest.json'),'utf8'));
+if(sha(await fs.readFile(path.join(pythonSource,localPatch.file.replace(/^python_libs\//,''))))!==localPatch.patchedSha256)throw Error('Local LoopStructural source changed; review and record the patch first');
+await copy('patches/manifest.json','licenses/local-patches/manifest.json');
+await copy('patches/'+localPatch.patch,'licenses/local-patches/'+localPatch.patch);
+const esbuild=await import(pathToFileURL(esbuildPath));
 const usedPackages=new Set();
 const entrypoints=['src/mcp.mjs','src/daemon.mjs','src/client.mjs','scripts/run-drillhole-workflow.mjs','scripts/confirm-business-native.mjs'];
 for(const entry of entrypoints){
@@ -76,7 +100,7 @@ for(const entry of entrypoints){
 }
 const licenses=[];
 for(const name of [...usedPackages].sort()){
-  const folder=path.join(ROOT,'node_modules',name),metadata=JSON.parse(await fs.readFile(path.join(folder,'package.json'),'utf8'));
+  const folder=path.join(nodeModules,name),metadata=JSON.parse(await fs.readFile(path.join(folder,'package.json'),'utf8'));
   const licenseFiles=(await fs.readdir(folder)).filter(n=>/^(licen[sc]e|copying|notice)/i.test(n));
   for(const file of licenseFiles){
     const source=path.join(folder,file),target='licenses/npm/'+name.replaceAll('/','__')+'/'+file;
@@ -84,9 +108,9 @@ for(const name of [...usedPackages].sort()){
   }
   licenses.push({name,version:metadata.version,license:metadata.license||'See retained notices',licenseFiles});
 }
-await put('licenses/dependencies.json',Buffer.from(JSON.stringify({node:assetDependencies.node,npm:licenses,python:Object.fromEntries(Object.entries(depsInfo).map(([name,value])=>[name,value.version]))},null,2)));
+await put('licenses/dependencies.json',Buffer.from(JSON.stringify({node:assetDependencies.node,npm:licenses,python:{...Object.fromEntries(Object.entries(depsInfo).map(([name,value])=>[name,value.version])),...geologyDependencies}},null,2)));
 await put('package.json',Buffer.from(JSON.stringify({name:'arcgis-pro-agent',version,private:true,type:'module',engines:{node:'>=24'}},null,2)));
-for(const [name,command] of [['安装.cmd','install'],['诊断.cmd','doctor'],['运行合成示例.cmd','demo']]){
+for(const [name,command] of [['安装.cmd','install'],['诊断.cmd','doctor'],['运行合成示例.cmd','demo'],['运行地质示例.cmd','geology-demo']]){
   const cmd='@echo off\r\nsetlocal\r\nchcp 65001 >nul\r\n"%~dp0runtime\\node.exe" "%~dp0app\\manager.mjs" '+command+' %*\r\nset "result=%ERRORLEVEL%"\r\npause\r\nexit /b %result%\r\n';
   await put(name,Buffer.from(cmd));
 }
@@ -96,5 +120,5 @@ for(const relative of [...selected].sort()){
   files.push({path:relative,bytes:bytes.length,sha256:sha(bytes)});
 }
 await fs.writeFile(path.join(output,'manifest.json'),JSON.stringify({name:'ArcGIS Pro Agent',version,nativeVersion:'0.4.2',protocol:'arcgis-pro-agent/v1',platform:'win-x64',supportedPro:'3.7.x',files},null,2));
-await fs.writeFile(path.join(ROOT,'evidence/distribution/build.json'),JSON.stringify({at:new Date().toISOString(),output,version,files:files.length,bytes:files.reduce((s,f)=>s+f.bytes,0),allowlist:[...selected].sort(),excluded:['config.local.json','state/','workspace/','work/','evidence/','personal datasets/projects','host user configuration and logs'],coreSourceModified:false},null,2));
+await fs.writeFile(path.join(ROOT,'evidence/distribution/build.json'),JSON.stringify({at:new Date().toISOString(),output,version,files:files.length,bytes:files.reduce((s,f)=>s+f.bytes,0),allowlist:[...selected].sort(),excluded:['config.local.json','state/','workspace/','work/','evidence/','personal datasets/projects','host user configuration and logs'],coreSourceModified:true},null,2));
 console.log(JSON.stringify({output,version,files:files.length,logicalBytes:files.reduce((s,f)=>s+f.bytes,0)}));

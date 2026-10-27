@@ -29,6 +29,26 @@ async function setup(t, invokeOverride) {
   return { e, root, world, invoke, prepare };
 }
 
+test('terrain bytes are frozen with the model before background geology execution',async t=>{
+ const {e,root}=await setup(t);
+ const terrain=path.join(root,'terrain.tif'),model=path.join(root,'model.json');
+ await fs.writeFile(terrain,'reviewed raster bytes');await fs.writeFile(model,JSON.stringify({terrain:{path:terrain}}));
+ const p=await e.prepare({capabilityId:'worker.geology_model',arguments:{modelPath:model,outputPath:path.join(root,'new-model')},authorizationScope:'isolated staged input drift test'});
+ await fs.writeFile(terrain,'changed since review');
+ const job=await terminal(e,e.start({preparedId:p.preparedId,operationKey:'terrain-drift'}).id);
+ assert.equal(job.state,'failed');assert.equal(job.result.execution_status,'rejected_before_execution');assert.match(job.result.error,/STALE_INPUT/);
+ assert.equal(await fs.access(path.join(root,'new-model')).then(()=>true).catch(()=>false),false);
+});
+
+test('background GP rejects source-coordinate defaulting and absolute paths outside the task',async t=>{
+ const {e,root}=await setup(t);
+ const outputPath=path.join(root,'new.shp');
+ const prepare=(tool,parameters)=>e.prepare({capabilityId:'worker.gp',arguments:{tool,parameters,outputPath},authorizationScope:'owned staged GP only'});
+ await assert.rejects(prepare('Project_management',[path.join(root,'in.shp'),outputPath]),/USE_CHECKED_REPROJECT/);
+ await assert.rejects(prepare('Buffer_analysis',['C:\\original-data\\source.shp',outputPath,'10 Meters']),/Stage absolute file/);
+ await assert.rejects(prepare('CopyFeatures_management',[path.join(root,'in.shp')]),/outputPath must occur/);
+});
+
 test('lost start response can be reconciled by key; repeated key executes once', async t => {
   const { e, world, prepare } = await setup(t); const op = await prepare();
   const first = e.start({ preparedId: op.preparedId, operationKey: 'once' });
@@ -119,6 +139,82 @@ test('generic Project cannot bypass explicit datum and frozen-selection checks',
   e.catalog={tools:['Project_management']};
   await assert.rejects(e.prepare({capabilityId:'run_gp_generic',arguments:{processId:10,toolName:'management.Project',parameters:['E:/input.gdb/source',path.join(root,'projected.shp'),'32618'],outputPath:path.join(root,'projected.shp'),environment:{},confirm:true},authorizationScope:'test explicit projection contract'}),/CHECKED_REPROJECT/);
   await assert.rejects(e.prepare({capabilityId:'run_geoprocessing',arguments:{processId:10,tool:'project',inputLayerUris:['unique/layer'],outputPath:path.join(root,'legacy_projected.shp'),targetWkid:32618,confirm:true},authorizationScope:'test legacy projection contract'}),/CHECKED_REPROJECT/);
+});
+
+test('extension discovery exposes actual license status without claiming tool execution', async t => {
+  const { e } = await setup(t);
+  assert.equal(e.search('extensions').capabilities.some(x => x.id === 'worker.extensions'), true);
+  const info = await e.describe('worker.extensions');
+  assert.ok(info.schema);
+  const op = await e.prepare({capabilityId:'worker.extensions',arguments:{},authorizationScope:'read available extensions'});
+  e.worker = async req => ({execution_status:'succeeded',verification_status:'unverified',extensions:[{code:'3D',status:'Available'}]});
+  const j = await terminal(e, e.start({preparedId:op.preparedId,operationKey:'extensions'}).id);
+  assert.equal(j.result.outputs.extensions[0].status,'Available');
+  assert.equal(j.result.verification_status,'unverified');
+});
+
+test('section operation binds a staged geometry manifest and rejects invalid corridor dimensions', async t => {
+  const { e, root } = await setup(t);
+  const geometryPath = path.join(root, 'geometry.json');
+  await fs.writeFile(geometryPath, JSON.stringify({datasets:{},coordinateMetadata:{wkid:26909}}));
+  const args = {geometryPath,outputPath:path.join(root,'section'),start:[0,0],end:[100,0],halfWidth:10};
+  const op = await e.prepare({capabilityId:'worker.section',arguments:args,authorizationScope:'project staged drillholes'});
+  assert.equal(op.args.inputDigests[0].path, await fs.realpath(geometryPath));
+  assert.equal(op.args.inputDigests[0].sha256.length,64);
+  await assert.rejects(e.prepare({capabilityId:'worker.section',arguments:{...args,halfWidth:-1},authorizationScope:'test'}));
+});
+
+test('geological modeling binds an explicit staged input and new output directory', async t => {
+  const {e,root}=await setup(t); const modelPath=path.join(root,'model.json');
+  await fs.writeFile(modelPath,'{}');
+  const contactsPath=path.join(root,'contacts.json');await fs.writeFile(contactsPath,'{}');
+  const op=await e.prepare({capabilityId:'worker.geology_model',arguments:{modelPath,contactsPath,outputPath:path.join(root,'voxels')},authorizationScope:'model staged contacts'});
+  assert.equal(op.args.inputDigests[0].path,await fs.realpath(modelPath));
+  assert.equal(op.args.inputDigests[1].path,await fs.realpath(contactsPath));
+  await assert.rejects(e.prepare({capabilityId:'worker.geology_model',arguments:{modelPath,outputPath:modelPath},authorizationScope:'test'}),/already exists/);
+});
+
+test('model capability describes the required project-local model file format', async t => {
+  const {e}=await setup(t);const info=await e.describe('worker.geology_model');
+  assert.equal(info.modelFile.example.units,'m');
+  assert.equal(info.modelFile.example.scalarUnit,'m');
+  assert.ok(info.modelFile.example.contacts.length>=4);
+  assert.ok(info.modelFile.example.classes.length>=1);
+  assert.match(info.modelFile.note,/synthetic/i);
+});
+
+test('drillhole intake accepts collar and survey without optional assay or lithology files', async t => {
+  const {e,root}=await setup(t);
+  const collar=path.join(root,'collar.csv'), survey=path.join(root,'survey.csv');
+  await fs.writeFile(collar,'fixture');await fs.writeFile(survey,'fixture');
+  const op=await e.prepare({capabilityId:'worker.drillhole_intake',arguments:{paths:{collar,survey},outputPath:path.join(root,'intake'),wkid:26909,units:'m',dipConvention:'SURPAC_STANDARD',northReference:'GRID_NORTH'},authorizationScope:'optional source tables test'});
+  assert.equal(op.args.inputDigests.length,2);
+});
+
+test('model section binds its staged model and enforces finite section parameters', async t => {
+  const {e,root}=await setup(t);const modelPath=path.join(root,'model.json');await fs.writeFile(modelPath,'{}');
+  const args={modelPath,outputPath:path.join(root,'slice'),start:[0,0],end:[10,0],samples:10};
+  const op=await e.prepare({capabilityId:'worker.model_section',arguments:args,authorizationScope:'slice staged synthetic model'});
+  assert.equal(op.args.inputDigests[0].path,await fs.realpath(modelPath));
+  await assert.rejects(e.prepare({capabilityId:'worker.model_section',arguments:{...args,samples:0},authorizationScope:'test'}));
+});
+
+test('custom toolbox discovery and execution bind reviewed toolbox bytes and a new staged output', async t => {
+  const {e,root}=await setup(t);const toolboxPath=path.join(root,'reviewed.pyt');await fs.writeFile(toolboxPath,'fixture');
+  const catalog=await e.prepare({capabilityId:'worker.toolbox_catalog',arguments:{toolboxPath},authorizationScope:'reviewed toolbox discovery'});
+  assert.equal(catalog.args.inputDigests[0].path,await fs.realpath(toolboxPath));
+  const outputPath=path.join(root,'point.shp');
+  const op=await e.prepare({capabilityId:'worker.toolbox_run',arguments:{toolboxPath,tool:'MakePoint',parameters:[outputPath],outputPath},authorizationScope:'reviewed toolbox execution'});
+  assert.equal(op.args.inputDigests[0].sha256.length,64);
+  await assert.rejects(e.prepare({capabilityId:'worker.toolbox_run',arguments:{toolboxPath,tool:'MakePoint',parameters:['unrelated'],outputPath},authorizationScope:'test'}),/outputPath/);
+});
+
+test('lithology contact extraction binds staged geometry and explicit transition rules', async t => {
+  const {e,root}=await setup(t);const geometryPath=path.join(root,'geometry.json');await fs.writeFile(geometryPath,'{}');
+  const args={geometryPath,outputPath:path.join(root,'contacts'),rules:[{above:'upper',below:'lower',value:50}]};
+  const op=await e.prepare({capabilityId:'worker.contacts',arguments:args,authorizationScope:'extract known boundaries'});
+  assert.equal(op.args.inputDigests[0].path,await fs.realpath(geometryPath));
+  await assert.rejects(e.prepare({capabilityId:'worker.contacts',arguments:{...args,rules:[]},authorizationScope:'test'}));
 });
 
 test('repreparing unchanged semantic content deduplicates despite new transport request IDs', async t => {

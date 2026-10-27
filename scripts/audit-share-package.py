@@ -21,12 +21,14 @@ with zipfile.ZipFile(archive) as package:
     manifest = json.loads(package.read('manifest.json'))
     allowed = {entry['path'] for entry in manifest['files']} | {'manifest.json'}
     metadata = names - allowed
-    assert metadata == {'.artifact-bundle.json'}, metadata
+    assert metadata == set(), metadata
     for name in names:
         relative = PurePosixPath(name)
         assert not relative.is_absolute() and '..' not in relative.parts
         assert not set(relative.parts) & {'state', 'workspace', 'work', 'evidence', 'node_modules', '__pycache__'}
-        assert relative.suffix.lower() not in {'.aprx', '.gdb', '.csv', '.xlsx', '.sqlite', '.log', '.pdb', '.map'}
+        assert relative.suffix.lower() not in {'.aprx', '.gdb', '.xlsx', '.sqlite', '.log', '.pdb', '.map'}
+        if relative.suffix.lower() == '.csv':
+            assert relative.parts[0] == 'python_libs', name
         assert relative.name not in {'config.local.json', 'auth.json', 'config.toml'}
         inspect(name, package.read(name))
     assert set(path.relative_to(restored).as_posix() for path in restored.rglob('*') if path.is_file() and path.relative_to(restored).as_posix() in allowed) == allowed
@@ -38,6 +40,7 @@ with zipfile.ZipFile(archive) as package:
     native = package.read('addin/LocalProConnector.esriAddinX')
     with zipfile.ZipFile(io.BytesIO(native)) as addin:
         assert addin.testzip() is None
+        assert set(addin.namelist()) == {'Install/ProConnector.dll', 'Config.daml'}
         for name in addin.namelist():
             assert not name.lower().endswith('.pdb'), name
             inspect('addin::' + name, addin.read(name))

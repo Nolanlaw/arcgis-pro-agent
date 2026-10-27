@@ -2,7 +2,7 @@
 
 把 ArcGIS Pro 接入支持 MCP 的本地 Agent，用自然语言查看工程、运行地理处理工具和完成钻孔工作流。
 
-[下载安装包](https://github.com/Nolanlaw/arcgis-pro-agent/releases/tag/v0.3.1-docs1) · [使用手册](distribution/README.md) · [构建与测试](BUILD.md)
+[下载安装包](https://github.com/Nolanlaw/arcgis-pro-agent/releases/latest) · [使用手册](distribution/README.md) · [构建与测试](BUILD.md)
 
 ## 功能
 
@@ -10,12 +10,15 @@
 - 操作地图视图和布局，运行 ArcGIS Pro 地理处理工具。
 - 导入 CSV 或多表 XLSX 钻孔数据，检查字段、孔号、测斜和区间。
 - 生成带 Z/M 的钻孔轨迹和区间几何，按布局模板批量导出 PDF、PNG 和图册。
+- 根据接触点、方向观测及明确的断层和地层关系，生成多套地层、不整合与褶皱模型。
+- 按地形裁切模型，导出体素、OBJ、multipatch、分类体积表，以及带刻度的剖面图册。
+- 发现本机 ArcPy 工具、Pro 命令和自定义工具箱；通过后台 GP、当前工程接口或审查过的 Python 完成处理。
 
 ## 安装
 
 需要 Windows x64、已授权的 ArcGIS Pro 3.7（包含 ArcPy）和支持本地 stdio MCP 的 Agent。当前版本已使用 Codex 验证。
 
-1. 从 [v0.3.1 文档更新版](https://github.com/Nolanlaw/arcgis-pro-agent/releases/tag/v0.3.1-docs1) 下载 `ArcGIS-Pro-Agent-0.3.1-docs1-win-x64.zip`，完整解压到可写目录。
+1. 从 [v0.5.0](https://github.com/Nolanlaw/arcgis-pro-agent/releases/tag/v0.5.0) 下载 `ArcGIS-Pro-Agent-0.5.0-win-x64.zip`，完整解压到可写目录。当前仓库为私有仓库，需要先接受访问邀请并登录 GitHub。
 2. 保存并关闭 ArcGIS Pro，双击解压目录中的 **安装.cmd**。
 3. 重新打开 Pro 和 Agent，双击 **诊断.cmd**。看到 `CONNECTED` 表示已发现兼容的 Pro 插件。
 4. 在 Agent 中先试着查看当前工程。
