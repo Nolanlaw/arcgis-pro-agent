@@ -49,7 +49,7 @@ with zipfile.ZipFile(archive) as package:
     assert 'licenses/node-LICENSE.txt' in names
     assert any(name.startswith('licenses/openpyxl/') for name in names)
     assert any(name.startswith('licenses/et_xmlfile/') for name in names)
-print(json.dumps({'status': 'passed', 'version': manifest['version'], 'payloadFiles': len(allowed), 'archiveMembers': len(names),
+print(json.dumps({'status': 'passed', 'version': manifest['version'], 'payloadFiles': len(manifest['files']), 'archiveMembers': len(names),
                   'nestedAddinMembers': len(checked) - len(names), 'privacyMarkerHits': 0, 'privateFileRoles': 0,
                   'restoredPayloadHashesMatch': True, 'nativeDllSha256': native_dll_hash,
                   'zipBytes': archive.stat().st_size, 'zipSha256': hashlib.sha256(archive.read_bytes()).hexdigest()}, ensure_ascii=False))

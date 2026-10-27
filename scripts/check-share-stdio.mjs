@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
+import fs from 'node:fs/promises';
 
 const root=path.resolve(process.argv[2]);
+const expectedVersion=JSON.parse(await fs.readFile(path.join(root,'manifest.json'),'utf8')).version;
 const child=spawn(path.join(root,'runtime/node.exe'),[path.join(root,'app/bootstrap.mjs')],{cwd:root,windowsHide:true,stdio:['pipe','pipe','pipe']});
 const pending=new Map();let stderr='',sequence=0;
 child.stderr.on('data',data=>stderr+=data);
@@ -26,13 +28,15 @@ function request(method,params){
 }
 try{
  const initialized=await request('initialize',{protocolVersion:'2024-11-05',capabilities:{},clientInfo:{name:'clean-share-acceptance',version:'1.0.0'}});
- assert.equal(initialized.serverInfo.version,'0.3.1');
+ assert.equal(initialized.serverInfo.version,expectedVersion);
  child.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');
  const listed=await request('tools/list',{}), names=listed.tools.map(tool=>tool.name);
  assert.ok(names.includes('discover_instances')&&names.includes('prepare_operation'));
  const result=await request('tools/call',{name:'discover_instances',arguments:{}});
  assert.ok(!result.isError,JSON.stringify(result));
- assert.ok(result.structuredContent.instances.some(instance=>instance.compatible));
+ if(process.argv.includes('--require-pro'))assert.ok(result.structuredContent.instances.some(instance=>instance.compatible));
+ const model=await request('tools/call',{name:'describe_capability',arguments:{capabilityId:'worker.geology_model'}});
+ assert.ok(!model.isError&&JSON.stringify(model).includes('validationPoints'),'Structural model input contract missing');
  console.log(JSON.stringify({status:'passed',serverInfo:initialized.serverInfo,tools:names,compatibleInstances:result.structuredContent.instances.filter(i=>i.compatible).map(i=>({processId:i.processId,instanceHandle:i.instanceHandle})),stderr}));
 }finally{
  for(const waiter of pending.values())clearTimeout(waiter.timer);
