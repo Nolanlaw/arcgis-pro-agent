@@ -1,0 +1,9 @@
+{
+  "repository": "DOI-USGS/gems-tools-pro",
+  "tag": "v2.13.7",
+  "commit": "f6008e7a5d0c10a0a56ed631a88d704d43a47c71",
+  "license": "CC0-1.0",
+  "sourceZip": "https://codeload.github.com/DOI-USGS/gems-tools-pro/zip/refs/tags/v2.13.7",
+  "sourceZipSha256": "9bc2da202337af08cbda4a56a36957a84e92137809e3eed0279e7e18cde1a0f9",
+  "upstreamModified": false
+}

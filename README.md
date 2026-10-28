@@ -4,6 +4,8 @@
 
 [下载安装包](https://github.com/Nolanlaw/arcgis-pro-agent/releases/latest) · [使用手册](distribution/README.md) · [构建与测试](BUILD.md)
 
+[常用扩展示例](examples/extensions/README.md)提供 Data Reviewer、LocateXT、线性参考、Publisher 和 USGS GeMS 的可复用入口，使用同一个 MCP 连接。各项实际验收范围在示例说明中列明。
+
 ## 功能
 
 - 查看当前工程、地图、图层和未保存的修改。

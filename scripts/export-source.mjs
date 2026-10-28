@@ -22,6 +22,7 @@ await select('distribution',/\.(mjs|py|ps1|md)$/);
 await select('vendor/arcgis-pro-mcp',/^(LICENSE|server\.mjs|bridge\.mjs|tools\.mjs)$/);
 await select('vendor/arcgis-pro-mcp/addin',/\.(cs|csproj|daml)$/);
 await select('patches',/\.(patch|json)$/);
+await select('examples/extensions',/\.(py|json|md)$/);
 await select('tests',/^(test_.*\.py|.*\.test\.mjs|verify_geology_business\.py|verify_section_pdfs\.py|verify_product_mutations\.py)$/);
 files.add('tests/fixtures/synthetic-toolbox.pyt');
 for(const name of ['build-share.mjs','record-loop-patch.py','run-drillhole-workflow.mjs','confirm-business-native.mjs','check-share-stdio.mjs','check-share-business.py','check-share-pdf.py','audit-share-package.py','export-source.mjs'])files.add('scripts/'+name);
