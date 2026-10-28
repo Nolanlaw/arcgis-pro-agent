@@ -17,13 +17,13 @@ MCP 集成检查在本仓库自己的目录下查询一个不存在的稳定作�
 
 ## 重建离线软件目录
 
-原始 Release 提供已核验的 Windows Node 运行时、Python XLSX 依赖、许可证和 native 0.4.2 插件。将原始 Release ZIP 解压到一个新的资产目录，再运行：
+完整的 0.5.0 Release 可提供固定版本的 Node、Python 依赖与许可证。原生插件使用本次源码构建并验收的 0.6.0 文件，不从旧资产中替换回来。
 
 ```powershell
-node scripts/build-share.mjs --assets "C:/GIS/ArcGISProAgent-build-assets"
+node scripts/build-share.mjs --assets "C:/GIS/ArcGISProAgent-build-assets" --native "C:/GIS/build/LocalProConnector.esriAddinX" --output "C:/GIS/build/package"
 ```
 
-脚本先核对资产清单和哈希，再复用固定版本运行资源，使用当前源码和已安装的 esbuild 重建 `work/distribution/package/`。不会读取发布者的私有构建元数据、安装 ArcGIS、改变共享 Python 环境或修改系统 Node。
+脚本先核对资产清单和哈希，再复用固定运行资源和已安装的 esbuild，写入指定软件目录。输出目录必须另行指定，不能使用已安装或运行过的目录。脚本不会安装 ArcGIS、改变共享 Python 环境或修改系统 Node。
 
 输出含 manifest.json 和安装、诊断、钻孔示例、地质示例四个入口。应从这个软件目录创建 ZIP；普通源码 ZIP 不能替代离线安装包。修改依赖或运行资源时，要重新核对其版本、许可和真实行为，不能沿用旧清单冒充新验收。
 
@@ -33,13 +33,15 @@ Python 行为检查使用 Pro 3.7 的 Python，运行 `python -m unittest discov
 
 ## 重建 Pro 原生插件
 
-当前 Release 的 native 0.4.2 已有真实 Pro 验收。需要修改 C# 时，自备 .NET 10 SDK 和合法 Pro 3.7 安装：
+0.6.0 插件保留 `arcgis-pro-agent/v1` 和 0.4.2 兼容握手，另外通过 `connectorBuild` 与 `features` 报告新增接口。构建需要 .NET 10 SDK 和合法 Pro 3.7 安装：
 
 ```powershell
 dotnet build vendor/arcgis-pro-mcp/addin/Connector.csproj -c Release -p:ProRoot="C:/Program Files/ArcGIS/Pro"
 ```
 
-csproj 不复制 Esri 引用程序集。安装包只包含自己的 ProConnector.dll 和 Config.daml；以这两个文件组成 ZIP 后使用 `.esriAddinX` 扩展名，并按 ArcGIS 官方 Add-In Manager 流程安装。不要打包 Esri DLL、调试 PDB、SDK、许可证或宿主配置。新的插件二进制需另行在匹配的 Pro 中验收，不能借用旧版验收结果。
+csproj 不复制 Esri 引用程序集。`.esriAddinX` 是一个 ZIP，里面的两个路径必须为 `Config.daml` 和 `Install/ProConnector.dll`。DLL 放在 ZIP 根目录时 Pro 不会装载。不要打包 Esri DLL、调试 PDB、SDK、许可证或宿主配置。新的插件二进制须在匹配 Pro 中实际验收。
+
+原生接入的合成资料由 `tests/prepare_tool_workflows.py` 创建；`tests/accept_agent_tools.mjs` 通过真实 stdio MCP 执行，`tests/verify_agent_tools.py` 独立读取结果。模型生成代码及 Apache-2.0 许可位于 `src/modelbuilder_reuse/`，只适配到现有 worker，不另起桥接服务。
 
 ## 业务和图件核对
 

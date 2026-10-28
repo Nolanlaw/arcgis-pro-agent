@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import os from 'node:os';
@@ -23,7 +24,19 @@ const extras = {
   save_project_as: 'Save current in-memory project to a NEW APRX and activate it. Data references are retained; does not copy the whole dataset. Requires confirmEntireProject.',
   open_gp_tool: 'Open an installed GP in the native docked tool pane with explicit parameters, then use actual UI. Opening is unverified; read get_ui_result and independent data afterward.',
   get_ui_result: 'Read callback state/messages for one native tool-pane operation using uiOperationKey.',
+  get_operation_events: 'Read bounded GP phase, message and progress events by operation key without waiting for the write queue.',
+  get_gp_history: 'Read real native project geoprocessing history with item IDs and tool results.',
+  add_table:'Add an explicit staged standalone table through the native SDK; no project save.',
+  list_tables:'List actual standalone table names and URIs from the active map.',
+  evaluate_arcade: 'Evaluate Arcade with the installed public SDK engine; restricted profile by default, explicit variables and typed result, no data writes.',
+  edit_feature_batch: 'Atomically apply heterogeneous per-row changes and optional feature creates. Every changed field requires its expected value; no automatic save of pending user edits.',
   'worker.catalog': 'Enumerate installed ArcPy tools and environments; does not access CURRENT.',
+  'worker.model_create': 'Reuse the pinned Apache-2.0 model generator to create a new editable .atbx from a staged JSON specification. Admits supported linear feature-class chains; execution is checked separately.',
+  'worker.model_inspect': 'Read staged .atbx model parameters, variables and process wiring without executing the model or changing an existing toolbox.',
+  'worker.raster_statistics': 'Read exact raster cell statistics in bounded blocks, separately per band; honor declared NoData and keep valid zeros. New JSON report only; no source pixels/statistics written.',
+  'worker.dataset_schema': 'Read staged dataset fields, CRS, attribute rules, topology/network metadata and children through installed Describe. Discovery does not certify validation.',
+  'worker.schema_clone': 'Copy a staged feature class/table into a NEW file geodatabase, then add explicit fields and Arcade constraints to that copy. Never edits source schema.',
+  'worker.topology_audit': 'Copy staged polygons to a NEW file geodatabase, create and validate explicit topology rules, export real errors. The input coordinates are preserved.',
   'worker.command_catalog': 'Search installed Pro DAML command IDs. Execute available commands through live invoke_command; discovery alone does not prove execution.',
   'worker.gp': 'Execute an installed ArcPy ListTools tool against staged file arguments and a new output without a live Pro window. Describe real parameters first; same-user process, not a sandbox.',
   'worker.extensions': 'Report ArcGIS extension license availability; availability is not proof a tool ran successfully.',
@@ -44,9 +57,21 @@ const extras = {
   'worker.script': 'Execute a project-local reviewed Python file in installed ArcPy. Same-user process, NOT a security sandbox; no CURRENT or concurrent save of a GUI-open APRX.',
 };
 const extraSchemas = {
+  'worker.model_create':z.strictObject({specPath:z.string().min(1),outputPath:z.string().min(1)}),
+  'worker.model_inspect':z.strictObject({toolboxPath:z.string().min(1)}),
+  get_operation_events:z.strictObject({processId:z.number().int().positive(),operationKey:z.string().min(1),afterSequence:z.number().int().nonnegative().default(0),limit:z.number().int().min(1).max(500).default(100)}),
+  get_gp_history:z.strictObject({processId:z.number().int().positive(),limit:z.number().int().min(1).max(500).default(50)}),
+  list_tables:z.strictObject({processId:z.number().int().positive()}),
+  add_table:z.strictObject({processId:z.number().int().positive(),path:z.string().min(1),confirm:z.literal(true)}),
+  evaluate_arcade:z.strictObject({processId:z.number().int().positive(),expression:z.string().min(1).max(65536),variables:z.record(z.string(),z.unknown()).default({}),profile:z.enum(['restricted','unrestricted']).default('restricted')}),
+  edit_feature_batch:z.strictObject({processId:z.number().int().positive(),layerUri:z.string().min(1),confirm:z.literal(true),updates:z.array(z.strictObject({objectId:z.string().regex(/^[0-9]+$/).refine(s=>BigInt(s)<=9223372036854775807n),values:z.record(z.string(),z.unknown()),expectedValues:z.record(z.string(),z.unknown())})).max(100).default([]),creates:z.array(z.strictObject({geometryJson:z.string().min(1).max(1048576),values:z.record(z.string(),z.unknown()).default({})})).max(100).default([])}).refine(a=>a.updates.length+a.creates.length>=1&&a.updates.length+a.creates.length<=100,{message:'Provide 1..100 edits'}),
+  'worker.raster_statistics': z.strictObject({inputPath:z.string().min(1),outputPath:z.string().min(1),blockSize:z.number().int().min(16).max(1024).default(256)}),
+  'worker.dataset_schema': z.strictObject({inputPath:z.string().min(1)}),
+  'worker.schema_clone': z.strictObject({inputPath:z.string().min(1),outputPath:z.string().min(1),schema:z.strictObject({fields:z.array(z.strictObject({name:z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,63}$/),type:z.enum(['SHORT','LONG','BIGINTEGER','FLOAT','DOUBLE','TEXT','DATE','GUID']),length:z.number().int().min(1).max(4096).optional(),alias:z.string().max(255).optional()})).max(100).default([]),attributeRules:z.array(z.strictObject({name:z.string().min(1).max(255),expression:z.string().min(1).max(65536),errorNumber:z.number().int().positive(),errorMessage:z.string().min(1).max(4096)})).max(100).default([])})}),
+  'worker.topology_audit': z.strictObject({inputPath:z.string().min(1),outputPath:z.string().min(1),rules:z.array(z.enum(['Must Not Overlap (Area)','Must Not Have Gaps (Area)'])).min(1).max(2).default(['Must Not Overlap (Area)'])}),
   'worker.section_book':z.strictObject({modelPath:z.string().min(1),geometryPath:z.string().min(1).optional(),projectPath:z.string().min(1),layoutName:z.string().min(1),mapFrameName:z.string().min(1),outputPath:z.string().min(1),dpi:z.number().int().min(72).max(600).default(160),pages:z.array(z.strictObject({id:z.string().regex(/^[A-Za-z0-9_-]+$/),start:z.tuple([z.number().finite(),z.number().finite()]),end:z.tuple([z.number().finite(),z.number().finite()]),samples:z.number().int().min(1).max(5000).default(100),texts:z.record(z.string(),z.string()).default({})})).min(1).max(100)}),
   'worker.command_catalog':z.strictObject({query:z.string().max(200).default(''),limit:z.number().int().min(1).max(200).default(100)}),
-  'worker.gp':z.strictObject({tool:z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/),parameters:z.array(z.union([z.string(),z.number().finite(),z.boolean(),z.null()])).max(256),outputPath:z.string().min(1),resources:z.array(z.string()).optional()}),
+  'worker.gp':z.strictObject({tool:z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/),parameters:z.array(z.union([z.string(),z.number().finite(),z.boolean(),z.null()])).max(256),outputPath:z.string().min(1),resources:z.array(z.string()).optional(),environment:z.strictObject({cellSize:z.union([z.number().positive(),z.enum(['MAXOF','MINOF'])]).optional(),snapRaster:z.string().optional(),mask:z.string().optional(),parallelProcessingFactor:z.string().regex(/^(?:(?:100|[1-9]?[0-9])%|[0-9]+)$/).optional(),outputCoordinateSystem:z.number().int().positive().optional(),resamplingMethod:z.enum(['NEAREST','BILINEAR','CUBIC','MAJORITY']).optional(),compression:z.enum(['NONE','LZ77','LZW','DEFLATE']).optional()}).optional()}),
   'worker.extensions': z.strictObject({}),
   'worker.drillhole_intake': z.strictObject({paths:z.partialRecord(z.enum(['collar','survey','lithology','assay']),z.string()).optional(),workbook:z.string().optional(),mapping:z.record(z.string(),z.record(z.string(),z.string())).optional(),outputPath:z.string(),wkid:z.number().int().positive(),units:z.enum(['m','ft']),dipConvention:z.enum(['SURPAC_STANDARD','POSITIVE_DOWN']),northReference:z.enum(['GRID_NORTH','SOURCE_NORTH_UNCONFIRMED']),verticalDatum:z.string().default('UNKNOWN'),sourceLabel:z.string().min(1).max(200).default('User-provided drillhole inputs'),analyteUnits:z.record(z.string(),z.string()).optional()}).refine(a=>!!a.paths!==!!a.workbook,{message:'Supply either paths or workbook'}),
   'worker.drillhole_trace': z.strictObject({receiptPath:z.string(),outputPath:z.string(),step:z.number().positive().default(5),endPolicy:z.enum(['reject','hold_last','extend_arc']).default('reject')}),
@@ -87,6 +112,7 @@ export class Engine {
   constructor(root, { invoke = bridge, sessions = listSessions, recover = true } = {}) {
     this.root = path.resolve(root); this.invoke = invoke; this.sessions = sessions;
     this.active = new Map(); this.resources = new Set(); this.pumping = false;
+    this.restoreCatalog();
     this.db = new DatabaseSync(path.join(this.root, 'state', 'jobs.sqlite'));
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY, hash TEXT NOT NULL, payload TEXT NOT NULL, created TEXT NOT NULL);
@@ -96,11 +122,65 @@ export class Engine {
     if (recover) this.db.exec("UPDATE jobs SET state='outcome_unknown' WHERE state IN ('running','cancel_requested')");
     setImmediate(() => this.pump());
   }
+  catalogSource() {
+    const config = JSON.parse(fsSync.readFileSync(path.join(this.root, 'config.local.json'), 'utf8'));
+    if (typeof config.proPython !== 'string' || !path.isAbsolute(config.proPython)) throw new Error('Configured Pro Python path required');
+    const python = fsSync.realpathSync(config.proPython);
+    const locations = [python];
+    for (let parent = path.dirname(python); path.dirname(parent) !== parent; parent = path.dirname(parent)) {
+      if (path.basename(parent).toLowerCase() === 'bin') {
+        locations.push(path.join(parent, 'ArcGIS.Core.dll'), path.join(path.dirname(parent), 'Resources', 'ArcToolbox', 'Toolboxes'));
+        break;
+      }
+    }
+    const entries = locations.map(location => {
+      try {
+        const stat = fsSync.statSync(location);
+        return stat.isDirectory() ? { path: location, entries: fsSync.readdirSync(location).sort().map(name => {
+          const item = fsSync.statSync(path.join(location, name)); return [name, item.size, item.mtimeMs];
+        }) } : { path: location, size: stat.size, mtimeMs: stat.mtimeMs };
+      } catch (error) { if (error.code === 'ENOENT') return { path: location, missing: true }; throw error; }
+    });
+    return digest(entries);
+  }
+  restoreCatalog() {
+    this.catalog = null; this.catalogStatus = { state: 'missing', reason: 'Run worker.catalog to discover installed tools' };
+    try {
+      const cached = JSON.parse(fsSync.readFileSync(path.join(this.root, 'state', 'catalog.json'), 'utf8'));
+      if (cached.schemaVersion !== 1 || !Array.isArray(cached.value?.tools) || !cached.value.tools.every(t => typeof t === 'string')) throw new Error('Unsupported or malformed catalog cache');
+      if (cached.source !== this.catalogSource()) { this.catalogStatus = { state: 'stale', reason: 'Pro interpreter or installed toolbox signature changed; refresh worker.catalog' }; return; }
+      this.catalog = cached.value; this.catalogStatus = { state: 'loaded', discoveredAt: cached.discoveredAt };
+    } catch (error) { if (error.code !== 'ENOENT') this.catalogStatus = { state: 'invalid', reason: error.message }; }
+  }
+  async persistCatalog(value) {
+    this.catalog = value; this.catalogStatus = { state: 'live', discoveredAt: now() };
+    try {
+      const envelope = { schemaVersion: 1, source: this.catalogSource(), discoveredAt: this.catalogStatus.discoveredAt, value };
+      const target = path.join(this.root, 'state', 'catalog.json');
+      const temporary = `${target}.${crypto.randomUUID()}.tmp`;
+      try { await fs.writeFile(temporary, JSON.stringify(envelope), { flag: 'wx' }); await fs.rename(temporary, target); }
+      finally { await fs.unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
+    } catch (error) { this.catalogStatus = { ...this.catalogStatus, persistence: 'unavailable', reason: error.message }; }
+  }
   decode(row) { return row ? { ...row, result: row.result ? JSON.parse(row.result) : null } : null; }
   get(id) {
     const job = this.decode(this.db.prepare('SELECT * FROM jobs WHERE id=?').get(id));
     if (!job) throw new Error('Unknown job ID');
     return job;
+  }
+  async progress(id, afterSequence = 0, limit = 100) {
+    const job = this.get(id);
+    const operation = JSON.parse(this.db.prepare('SELECT payload FROM operations WHERE id=?').get(job.operation_id).payload);
+    if (operation.capabilityId !== 'run_gp_generic') return { jobId:id,state:job.state,nativeProgress:false,note:'This operation reports durable job state; no native GP callback is attached.' };
+    const context = operation.context;
+    const live = await this.invoke(operation.args.processId, {action:'get_operation_events',operationKey:job.operation_key,afterSequence,limit,
+      requestId:crypto.randomUUID(),expectedInstance:context.state.instanceHandle,expectedProject:context.state.projectPath});
+    if (live._bridge?.instanceHandle !== context.state.instanceHandle) throw new Error('Native instance identity mismatch');
+    for (const event of live.events ?? []) {
+      const exists = this.db.prepare("SELECT 1 FROM events WHERE job_id=? AND state='progress' AND json_extract(detail,'$.sequence')=?").get(id,event.sequence);
+      if (!exists) this.db.prepare('INSERT INTO events(job_id,state,at,detail) VALUES(?,?,?,?)').run(id,'progress',now(),JSON.stringify(event));
+    }
+    return {jobId:id,state:job.state,nativeProgress:true,...live};
   }
   change(id, state, result = null) {
     this.db.prepare('UPDATE jobs SET state=?, result=?, updated=? WHERE id=?').run(state, result === null ? null : JSON.stringify(result), now(), id);
@@ -119,7 +199,8 @@ export class Engine {
     if (!Number.isSafeInteger(args.processId) || args.processId <= 0) throw new Error('Explicit processId required');
     const ping = await this.invoke(args.processId, { action: 'ping', requestId: crypto.randomUUID() });
     if (ping.software !== 'ArcGISPro' || ping.protocol !== 'arcgis-pro-agent/v1' || ping.version !== '0.4.2') throw new Error('Incompatible software/add-in protocol; do not mutate');
-    return this.invoke(args.processId, { ...args, action: 'inspect_context', requestId: crypto.randomUUID() });
+    const observed = await this.invoke(args.processId, { ...args, action: 'inspect_context', requestId: crypto.randomUUID() });
+    return {...observed,connector:{build:ping.connectorBuild,actions:ping.actions,features:ping.features}};
   }
   search(query = '', limit = 12) {
     limit = Math.max(1, Math.min(30, limit));
@@ -129,12 +210,12 @@ export class Engine {
     const matches = caps.filter(d => terms.every(t => (d.id + ' ' + d.description).toLowerCase().includes(t)));
     const catalog = this.catalog;
     const tools = (catalog?.tools ?? []).filter(t => terms.every(term => t.toLowerCase().includes(term))).slice(0, limit);
-    return { capabilities: matches.slice(0, limit), geoprocessing: tools, installedToolCount: catalog?.tools?.length ?? null,
+    return { capabilities: matches.slice(0, limit), geoprocessing: tools, installedToolCount: catalog?.tools?.length ?? null, catalogStatus: this.catalogStatus,
       note: catalog ? 'GP names from installed Pro; describe selected tools before calling run_gp_generic.' : 'Run worker.catalog once to discover installed GP tools.' };
   }
   async describe(id) {
     if (nativeDefinitions.has(id)) { const d = nativeDefinitions.get(id); return { id, description: d[2], schema: z.toJSONSchema(inputSchema(id, d[3])), readOnly: d[4], recovery: this.recovery(id) }; }
-    if (id in extras) return { id, description: extras[id], ...(extraSchemas[id] ? {schema:z.toJSONSchema(extraSchemas[id])}:{}), ...(id === 'worker.geology_model' ? {modelFile:geologyModelFile}:{}), recovery: this.recovery(id), scope: id.startsWith('worker.') ? 'Explicit file inputs; no live CURRENT state.' : 'Explicit process + expected native context.' };
+    if (id in extras) return { id, description: extras[id], ...(extraSchemas[id] ? {schema:z.toJSONSchema(extraSchemas[id])}:{}), ...(id === 'worker.geology_model' ? {modelFile:geologyModelFile}:{}), ...(id==='worker.model_create'?{modelSpecFile:{format:'Staged UTF-8 JSON. Linear feature-class chains; duplicate process labels are numbered. Model creation does not execute the tools.',references:'{{parameterName}} or {{step1}} for an earlier step output',example:{toolboxLabel:'Agent workflow',modelName:'BufferFeatures',parameters:[{name:'features',datatype:'feature_class'},{name:'result',datatype:'feature_class',direction:'Output'}],steps:[{tool:'analysis.Buffer',params:{in_features:'{{features}}',buffer_distance_or_field:'10 Meters'},output_param:'out_feature_class',output:'{{result}}'}]}}}:{}), recovery: this.recovery(id), scope: id.startsWith('worker.') ? 'Explicit file inputs; no live CURRENT state.' : 'Explicit process + expected native context.' };
     throw new Error('Unknown capability; search actual runtime catalog first');
   }
   recovery(id) {
@@ -149,9 +230,41 @@ export class Engine {
     if (nativeDefinitions.has(capabilityId)) args = inputSchema(capabilityId, nativeDefinitions.get(capabilityId)[3]).parse(args);
     else if (extraSchemas[capabilityId]) args = extraSchemas[capabilityId].parse(args);
     args = structuredClone(args);
-    if (['worker.drillhole_intake','worker.drillhole_trace','worker.batch_layout','worker.section_book','worker.section','worker.contacts','worker.geology_model','worker.model_section','worker.toolbox_catalog','worker.toolbox_run'].includes(capabilityId)) {
+    if (capabilityId === 'edit_feature_batch') {
+      args.objectIds = args.updates.map(row=>row.objectId);
+      if (new Set(args.objectIds).size !== args.objectIds.length) throw new Error('Duplicate object IDs in edit batch');
+      for (const row of args.updates) for (const field of Object.keys(row.values)) if (!(field in row.expectedValues)) throw new Error('Each changed field requires an expected value');
+    }
+    if(capabilityId==='add_table'&&!this.inside(args.path))throw new Error('Stage standalone tables inside this project');
+    if(capabilityId==='run_gp_generic') {
+      args.targetLayerUris=[...new Set([...(args.targetLayerUris??[]),...(args.parameters??[]).filter(p=>p?.layerUri).map(p=>p.layerUri)])];
+      args.targetTableUris=[...new Set([...(args.targetTableUris??[]),...(args.parameters??[]).filter(p=>p?.tableUri).map(p=>p.tableUri)])];
+    }
+    if (['worker.raster_statistics','worker.dataset_schema','worker.schema_clone','worker.topology_audit'].includes(capabilityId)) {
+      if (!this.inside(args.inputPath)) throw new Error('Stage workflow inputs inside this project');
+      let source = path.resolve(args.inputPath);
+      const parts = source.split(path.sep); const gdb = parts.findIndex(p => p.toLowerCase().endsWith('.gdb'));
+      if (gdb >= 0) source = parts.slice(0, gdb + 1).join(path.sep);
+      const files = [];
+      const gather = async current => {
+        const real = await fs.realpath(current);
+        if (!this.inside(real)) throw new Error('Workflow input resolves outside this project');
+        const stat = await fs.stat(real);
+        if (stat.isDirectory()) { for (const name of (await fs.readdir(real)).sort()) if (!name.endsWith('.lock')) await gather(path.join(real,name)); }
+        else files.push(real);
+      };
+      await gather(source);
+      if (gdb < 0 && path.extname(source).toLowerCase() === '.shp') {
+        for (const ext of ['.shx','.dbf','.prj','.cpg']) { const side = source.slice(0,-4)+ext; try { await gather(side); } catch(error) { if(error.code!=='ENOENT') throw error; } }
+      }
+      args.inputDigests = [];
+      for (const file of [...new Set(files)]) args.inputDigests.push({path:file,sha256:await this.fileDigest(file)});
+    }
+    if (['worker.drillhole_intake','worker.drillhole_trace','worker.batch_layout','worker.section_book','worker.section','worker.contacts','worker.geology_model','worker.model_section','worker.toolbox_catalog','worker.toolbox_run','worker.model_create','worker.model_inspect'].includes(capabilityId)) {
       let files = capabilityId === 'worker.drillhole_intake' ? Object.values(args.paths ?? {workbook:args.workbook}) : capabilityId === 'worker.drillhole_trace' ? [args.receiptPath] : ['worker.section','worker.contacts'].includes(capabilityId) ? [args.geometryPath] : ['worker.geology_model','worker.model_section'].includes(capabilityId) ? [args.modelPath] : ['worker.toolbox_catalog','worker.toolbox_run'].includes(capabilityId) ? [args.toolboxPath] : [args.projectPath,args.geometryPath];
       if (capabilityId === 'worker.section_book') files=[args.projectPath,args.modelPath,...(args.geometryPath?[args.geometryPath]:[])];
+      if (capabilityId === 'worker.model_create') files=[args.specPath];
+      if (capabilityId === 'worker.model_inspect') files=[args.toolboxPath];
       if (capabilityId === 'worker.drillhole_trace') {
         const receipt = JSON.parse(await fs.readFile(args.receiptPath,'utf8'));
         files.push(...Object.values(receipt.normalized_outputs ?? {}).map(p=>path.resolve(this.root,p)));
@@ -177,6 +290,7 @@ export class Engine {
     }
     if (capabilityId === 'run_geoprocessing' && args.tool === 'project') throw new Error('USE_CHECKED_REPROJECT: freeze the intended scope with CopyFeatures, then use worker.reproject with explicit CRS and transformation');
     if (capabilityId === 'worker.gp') {
+      for (const name of ['snapRaster','mask']) if (args.environment?.[name] && !this.inside(args.environment[name])) throw new Error('Stage environment datasets inside this project');
       if (/^Project_management$/i.test(args.tool)) throw new Error('USE_CHECKED_REPROJECT: use worker.reproject with explicit datum handling');
       if (!args.parameters.some(p=>typeof p==='string'&&path.resolve(p)===path.resolve(args.outputPath))) throw new Error('Declared outputPath must occur in GP parameters');
       for (const value of args.parameters.filter(p=>typeof p==='string')) for (const part of value.split(';')) {
@@ -187,6 +301,8 @@ export class Engine {
     let context = null;
     if (!capabilityId.startsWith('worker.')) {
       context = await this.context({ ...args, contextPurpose: capabilityId });
+      if (['get_operation_events','get_gp_history','evaluate_arcade','edit_feature_batch','add_table','list_tables'].includes(capabilityId) && !context.connector?.actions?.includes(capabilityId)) throw new Error('Connected add-in does not implement this capability; install connector build 0.6.0 or newer');
+      if (capabilityId === 'run_gp_generic' && args.parameters?.some(p=>p&&typeof p==='object'&&!Array.isArray(p)&&!('layerUri' in p)) && !context.connector?.features?.includes('typed_gp_args')) throw new Error('Typed GP arguments require connector build 0.6.0 or newer');
       if (capabilityId === 'save_edits' && context.state.hasEdits && !args.confirmAllPendingEdits) throw new Error('Saving affects all pending edits');
       if (capabilityId === 'run_gp_generic') {
         if (!args.toolName || !Array.isArray(args.parameters) || !args.outputPath) throw new Error('toolName, ordered parameters and a new outputPath required');
@@ -275,15 +391,15 @@ export class Engine {
   }
   async execute(job, op, activity) {
     let value;
+    const readOnly = nativeDefinitions.get(op.capabilityId)?.[4] || ['inspect_context', 'get_cim', 'get_ui_result','get_operation_events','get_gp_history','evaluate_arcade','list_tables'].includes(op.capabilityId);
     try {
       if (op.capabilityId.startsWith('worker.')) {
-        for (const input of op.args.inputDigests ?? []) if (crypto.createHash('sha256').update(await fs.readFile(input.path)).digest('hex') !== input.sha256) throw new Error('STALE_INPUT: prepared workflow source changed');
+        for (const input of op.args.inputDigests ?? []) if (await this.fileDigest(input.path) !== input.sha256) throw new Error('STALE_INPUT: prepared workflow source changed');
         if (op.args.scriptPath && crypto.createHash('sha256').update(await fs.readFile(op.args.scriptPath)).digest('hex') !== op.args.scriptSha256) throw new Error('STALE_SCRIPT: prepared script bytes changed');
         value = await this.worker({ ...op.args, mode: op.capabilityId.slice(7) }, job.id, activity);
-        if (op.capabilityId === 'worker.catalog' && value.execution_status === 'succeeded') { this.catalog = value; await fs.writeFile(path.join(this.root, 'state', 'catalog.json'), JSON.stringify(value)); }
+        if (op.capabilityId === 'worker.catalog' && value.execution_status === 'succeeded') await this.persistCatalog(value);
       } else {
         const c = op.context;
-        const readOnly = nativeDefinitions.get(op.capabilityId)?.[4] || ['inspect_context', 'get_cim', 'get_ui_result'].includes(op.capabilityId);
         value = await this.invoke(op.args.processId, { ...op.args, action: op.capabilityId, requestId: job.id,
           operationKey: job.operation_key, contextPurpose: op.capabilityId, requestDeadlineUtc: new Date(Date.parse(job.created) + (op.args.queueTimeoutMs ?? 600000)).toISOString(), expectedInstance: c.state.instanceHandle, expectedProject: c.state.projectPath, expectedFingerprint: readOnly ? undefined : c.fingerprint });
         if (value._bridge?.instanceHandle !== c.state.instanceHandle) throw new Error('Native instance identity mismatch');
@@ -294,8 +410,8 @@ export class Engine {
           next: 'Inspect the existing in-memory changes and file condition; retry only save_project, never replay the edits' }); return;
       }
       const precondition = /STALE_|EXPIRED_REQUEST|PROJECT_NOT_READY|UNKNOWN_CRS|EMPTY_SELECTION|Target feature layer not found in active map|Concurrent change or expected value mismatch/.test(e.message);
-      this.change(job.id, precondition ? 'failed' : 'outcome_unknown', { execution_status: precondition ? 'rejected_before_execution' : 'unknown', verification_status: 'unverified', persistence_status: 'unverified', error: e.message,
-        next: precondition ? 'Read current context and prepare again' : 'Inspect existing outputs and state; never replay this write automatically' }); return;
+      this.change(job.id, precondition || readOnly ? 'failed' : 'outcome_unknown', { execution_status: precondition ? 'rejected_before_execution' : readOnly ? 'failed' : 'unknown', verification_status: 'unverified', persistence_status: readOnly ? 'not_saved_or_not_applicable' : 'unverified', error: e.message,
+        next: precondition ? 'Read current context and prepare again' : readOnly ? 'Correct the read request and prepare it again' : 'Inspect existing outputs and state; never replay this write automatically' }); return;
     }
     const execution = value.executionStatus ?? value.execution_status ?? 'succeeded';
     const declaredOutputs = op.args.outputPath ? [op.args.outputPath] : [];
@@ -346,6 +462,11 @@ export class Engine {
     if (op.capabilityId === 'run_gp_generic') await this.invoke(op.args.processId, { action: 'cancel_operation', operationKey: job.operation_key, requestId: crypto.randomUUID() });
     // Arbitrary Python is not killed: GP/native children may still be committing.
     return this.get(id);
+  }
+  async fileDigest(file) {
+    const hash = crypto.createHash('sha256');
+    for await (const chunk of fsSync.createReadStream(file)) hash.update(chunk);
+    return hash.digest('hex');
   }
   async worker(request, jobId, activity) {
     const dir = path.join(this.root, 'state', 'workers'); await fs.mkdir(dir, { recursive: true });

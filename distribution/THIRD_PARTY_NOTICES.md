@@ -17,3 +17,8 @@ ArcGIS Pro, ArcPy, its SDK/runtime, Microsoft runtime components and GIS extensi
 Primary implementation references: Esri ArcGIS Pro SDK advanced topics and Manage Add-ins documentation; ArcPy ConvertWebMapToArcGISProject, Layout and Symbol APIs; official Node.js release files; the recipient's actual Codex CLI help for MCP registration.
 
 Figure integrity review used the Scientific Visualization procedural skill, described in Timothy Kassis, Vinayak Agarwal, Yuhuan He, Darshil Patel and Aubrey M. Brueckner (2026), *Scientific Agent Skills: A Library of Procedural Knowledge for Research Agents*, arXiv:2609.00065, https://doi.org/10.48550/arXiv.2609.00065. The current record was checked on 2026-10-28. This reference is an acknowledgement of the review procedure, not a claim of scientific or accessibility certification.
+
+
+## ModelBuilder graph authoring
+
+The model graph writer and reader reuse [ArcGIS_Salah_MCP](https://github.com/Ahmed-salah-muhammed/ArcGIS_Salah_MCP), pinned to commit `87afcec25fa2671113beedd0d7b0df12beb20dd7`, under Apache-2.0. The license and upstream hashes are retained in `src/modelbuilder_reuse/LICENSE` and `UPSTREAM.json`. Local changes adapt imports to the existing worker, require exclusive creation of new archives, disable separate project registration, and assign unique process labels after a reproduced Pro 3.7 execution failure with duplicate names. Unsupported graph patterns remain explicitly rejected; a generated archive alone is not an execution test. No second MCP server or upstream host configuration is included.

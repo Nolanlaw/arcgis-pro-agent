@@ -22,6 +22,10 @@ def validate_gp_request(root,request):
 
 
 def run_gp(arcpy,root,request):
+    from tool_workflows import checked_environment
+    environment=checked_environment(root,request.get('environment'))
+    if 'outputCoordinateSystem' in environment:
+        environment['outputCoordinateSystem']=arcpy.SpatialReference(environment['outputCoordinateSystem'])
     tool,output=validate_gp_request(root,request)
     if tool not in arcpy.ListTools():raise ValueError('Tool is not installed: '+tool)
     if arcpy.Exists(str(output)):raise ValueError('GP output already exists')
@@ -33,10 +37,10 @@ def run_gp(arcpy,root,request):
             if value not in (None,'','#') and isinstance(value,str):
                 target=Path(value).resolve()
                 if not target.is_relative_to(Path(root).resolve()) or arcpy.Exists(str(target)):raise ValueError('Every explicit GP output must be new and staged')
-    with arcpy.EnvManager(workspace=str(workspace),scratchWorkspace=str(workspace),overwriteOutput=False):
+    with arcpy.EnvManager(workspace=str(workspace),scratchWorkspace=str(workspace),overwriteOutput=False,**environment):
         result=getattr(arcpy,tool)(*request['parameters'])
     if not arcpy.Exists(str(output)) and not output.exists():raise ValueError('Tool returned without the declared output')
-    return {'tool':tool,'outputs':[str(output)],'toolMessages':result.getMessages(),'verification_status':'unverified','persistence_status':'output_exists_requires_content_readback',
+    return {'tool':tool,'outputs':[str(output)],'toolMessages':result.getMessages(),'environment':request.get('environment',{}),'verification_status':'unverified','persistence_status':'output_exists_requires_content_readback',
             'note':'Uses installed ArcPy and its license checks. Review parameters before execution; this same-user process is not a security sandbox.'}
 
 

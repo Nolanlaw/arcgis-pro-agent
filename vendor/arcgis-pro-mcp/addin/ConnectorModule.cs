@@ -64,7 +64,7 @@ internal class ConnectorModule : Module
                         var requested = ProTools.Cancellations.TryGetValue(ProTools.S(root, "operationKey"), out var cancellation);
                         if (requested) cancellation!.Cancel();
                         response = new { cancelRequested = requested, cancelled = false };
-                    } else if (action == "ping") response = await ProTools.ExecuteAsync(root);
+                    } else if (action is "ping" or "get_operation_events" or "get_gp_history" or "get_ui_result") response = await ProTools.ExecuteAsync(root);
                     else {
                         await writers.WaitAsync(stop.Token);
                         try { response = await ProTools.ExecuteAsync(root); } finally { writers.Release(); }

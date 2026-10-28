@@ -17,7 +17,6 @@ catch (e) {
   await fs.unlink(lockPath); await fs.writeFile(lockPath, lockValue, { flag: 'wx' });
 }
 const engine = new Engine(ROOT);
-try { engine.catalog = JSON.parse(await fs.readFile(path.join(ROOT, 'state', 'catalog.json'), 'utf8')); } catch {}
 const server = net.createServer(socket => {
   socket.setEncoding('utf8'); let buffer = ''; let handled = false;
   socket.on('error', () => {});
@@ -38,6 +37,7 @@ const server = net.createServer(socket => {
         case 'restore_operation': result = await engine.restore(a); break;
         case 'start_job': case 'execute_workflow': result = engine.start(a); break;
         case 'get_job': case 'inspect_artifacts': result = engine.get(a.jobId); break;
+        case 'get_job_progress': result = await engine.progress(a.jobId,a.afterSequence,a.limit); break;
         case 'cancel_job': result = await engine.cancel(a.jobId); break;
         case 'lookup_operation': result = engine.decode(engine.db.prepare('SELECT * FROM jobs WHERE operation_key=?').get(a.operationKey)); break;
         case 'shutdown':

@@ -1,0 +1,33 @@
+{
+  "repository": "https://github.com/Ahmed-salah-muhammed/ArcGIS_Salah_MCP",
+  "commit": "87afcec25fa2671113beedd0d7b0df12beb20dd7",
+  "license": "Apache-2.0",
+  "copyright": "Upstream contributors to ArcGIS_Salah_MCP",
+  "changes": [
+    "Local import adaptation only; no second MCP/bridge runtime",
+    "ZIP create mode x instead of w; existing output never overwritten",
+    "Datatype helpers extracted from upstream toolbox.py; project registration disabled"
+  ],
+  "files": [
+    {
+      "upstreamPath": "src/arcgis_pro_salah_mcp/pro/modelbuilder.py",
+      "sha256": "6b0d2fff50ea79c24bd0787b2aac55df4234bb01fb1e08280323ccb4b582243d",
+      "url": "https://raw.githubusercontent.com/Ahmed-salah-muhammed/ArcGIS_Salah_MCP/87afcec25fa2671113beedd0d7b0df12beb20dd7/src/arcgis_pro_salah_mcp/pro/modelbuilder.py"
+    },
+    {
+      "upstreamPath": "src/arcgis_pro_salah_mcp/pro/toolbox.py",
+      "sha256": "56e808cdb882f8e9cd3f9b47c1226e6ab523272d5c74b9844bd8dfc2d1b1b33a",
+      "url": "https://raw.githubusercontent.com/Ahmed-salah-muhammed/ArcGIS_Salah_MCP/87afcec25fa2671113beedd0d7b0df12beb20dd7/src/arcgis_pro_salah_mcp/pro/toolbox.py"
+    },
+    {
+      "upstreamPath": "src/arcgis_pro_salah_mcp/_result.py",
+      "sha256": "94cc272b2a154ae11964d9b2bda4205d43b23d05ca4dae8e2501949c84a38e54",
+      "url": "https://raw.githubusercontent.com/Ahmed-salah-muhammed/ArcGIS_Salah_MCP/87afcec25fa2671113beedd0d7b0df12beb20dd7/src/arcgis_pro_salah_mcp/_result.py"
+    },
+    {
+      "upstreamPath": "LICENSE",
+      "sha256": "6f02ef32ec16b040b31b490c6343abf892c7c58e833789de5db884304b2b140d",
+      "url": "https://raw.githubusercontent.com/Ahmed-salah-muhammed/ArcGIS_Salah_MCP/87afcec25fa2671113beedd0d7b0df12beb20dd7/LICENSE"
+    }
+  ]
+}

@@ -1,9 +1,11 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using ArcGIS.Core.CIM;
 using ArcGIS.Core.Data;
+using ArcGIS.Core.Geometry;
 using ArcGIS.Desktop.Core;
 using ArcGIS.Desktop.Core.Geoprocessing;
 using ArcGIS.Desktop.Framework.Threading.Tasks;
@@ -25,9 +27,27 @@ internal static partial class ProTools
         if (Optional(r, "layerUri") is string layerUri) targetUris.Add(layerUri);
         foreach (var key in new[] { "inputLayerUris", "targetLayerUris" })
             if (r.TryGetProperty(key, out var uris)) foreach (var uri in uris.EnumerateArray()) targetUris.Add(uri.GetString()!);
-        var ids = Ids(r); var targetData = new List<object>();
+        var ids = Optional(r, "contextPurpose") == "edit_feature_batch" && r.TryGetProperty("updates", out var edits)
+            ? edits.EnumerateArray().Select(e => long.Parse(S(e, "objectId"))).Distinct().ToArray() : Ids(r);
+        var targetData = new List<object>();
         var purpose = Optional(r, "contextPurpose");
-        var editingRelevant = purpose == null || purpose is "update_attributes" or "create_feature" or "save_edits" or "set_editing_enabled";
+        var targetTables = r.TryGetProperty("targetTableUris", out var tableUris) ? tableUris.EnumerateArray().Select(t => t.GetString()).ToHashSet() : new HashSet<string?>();
+        var standaloneTables = new List<object>();
+        foreach (var item in map?.GetStandaloneTablesAsFlattenedList() ?? []) {
+            using var table = item.GetTable(); using var def = table.GetDefinition();
+            var columns = def.GetFields().Where(f => f.FieldType is not (FieldType.Geometry or FieldType.Blob or FieldType.Raster)).Select(f => f.Name).ToArray();
+            var rows = new List<object>();
+            if (targetTables.Contains(item.URI) && B(r, "snapshotAllRows")) {
+                using var cursor = item.Search(new QueryFilter { SubFields = string.Join(",", columns) });
+                while (cursor.MoveNext()) {
+                    using var row = cursor.Current;
+                    rows.Add(columns.ToDictionary(c => c, c => Value(row[c])));
+                    if (rows.Count > 1000) throw new InvalidOperationException("Freeze large table inputs to a task-owned snapshot; at most 1000 exact rows");
+                }
+            }
+            standaloneTables.Add(new { uri = item.URI, name = item.Name, count = table.GetCount(), fields = columns, trackedRows = rows.Count, rowDigest = rows.Count > 0 ? Hash(JsonSerializer.Serialize(rows)) : null });
+        }
+        var editingRelevant = purpose == null || purpose is "update_attributes" or "create_feature" or "edit_feature_batch" or "save_edits" or "set_editing_enabled";
         var pendingRelevant = purpose == null || purpose is "save_edits" or "save_project";
         var cameraRelevant = purpose == null || purpose is "set_camera" or "zoom_to" or "export_map";
         foreach (var uri in targetUris.Order()) {
@@ -61,7 +81,7 @@ internal static partial class ProTools
             map = map == null ? null : new { uri = map.URI, name = map.Name, type = map.MapType.ToString(), wkid = map.SpatialReference?.Wkid },
             camera = cameraRelevant && MapView.Active?.Camera is { } camera ? CameraInfo(camera) : null,
             layers = layers.Select(l => new { identity = LayerInfo(l), source = SourceInfo(l), definitionDigest = Hash(l.GetDefinition().ToJson()), selectionCount = l is FeatureLayer fl ? fl.SelectionCount : 0 }).ToArray(),
-            layouts = Project.Current.GetItems<ArcGIS.Desktop.Layouts.LayoutProjectItem>().Select(i => new { name = i.Name, uri = i.Path, digest = Hash(i.GetLayout().GetDefinition().ToJson()) }).ToArray(), targets = targetData
+            layouts = Project.Current.GetItems<ArcGIS.Desktop.Layouts.LayoutProjectItem>().Select(i => new { name = i.Name, uri = i.Path, digest = Hash(i.GetLayout().GetDefinition().ToJson()) }).ToArray(), targets = targetData, tables = standaloneTables
         };
         return new { fingerprint = Hash(JsonSerializer.Serialize(state)), state };
     }
@@ -104,20 +124,57 @@ internal static partial class ProTools
         if (S(r, "toolName").Equals("management.Project", StringComparison.OrdinalIgnoreCase) || S(r, "toolName").Equals("Project_management", StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("USE_CHECKED_REPROJECT: freeze intended selection/query scope, then use worker.reproject with explicit coordinate and transformation metadata");
         Confirm(r); var key = S(r, "operationKey"); using var cancel = new CancellationTokenSource();
         if (!Cancellations.TryAdd(key, cancel)) throw new InvalidOperationException("Operation is already running");
+        PruneOldGpOperations();
+        var opState = new GpOperationState { OperationKey = key, ToolName = S(r, "toolName"), StartedUtc = DateTimeOffset.UtcNow.ToString("O"), IsRunning = true, ExecutionStatus = "running" };
+        GpOperations[key] = opState;
+        opState.AddEvent("Started", "initialized", $"Started tool {opState.ToolName}");
         try {
+            var historyBefore = await QueuedTask.Run(() => Project.Current.GetItems<Item>().OfType<IGPHistoryItem>().OfType<Item>().Select(h => h.ID).ToHashSet());
             var prepared = await QueuedTask.Run(() => {
                 Guard(r);
                 object? ConvertParameter(JsonElement e) {
-                    if (e.ValueKind == JsonValueKind.Object && e.TryGetProperty("layerUri", out var uri)) {
-                        var layer = View().Map.GetLayersAsFlattenedList().SingleOrDefault(l => l.URI == uri.GetString()) ?? throw new ArgumentException("GP layer URI not found");
-                        if (layer is FeatureLayer fl) {
-                            using var fc = fl.GetFeatureClass(); using var fd = fc.GetDefinition();
-                            if (fd.GetSpatialReference() is not { } sr || sr.Name is "Unknown" or "未知") throw new InvalidOperationException("UNKNOWN_CRS: identify the real CRS first");
-                            if (B(r, "requireSelection") && fl.SelectionCount == 0) throw new InvalidOperationException("EMPTY_SELECTION: full-layer fallback is forbidden");
+                    if (e.ValueKind == JsonValueKind.Object) {
+                        if (e.TryGetProperty("layerUri", out var uri)) {
+                            var layer = View().Map.GetLayersAsFlattenedList().SingleOrDefault(l => l.URI == uri.GetString()) ?? throw new ArgumentException("GP layer URI not found");
+                            if (layer is FeatureLayer fl) {
+                                using var fc = fl.GetFeatureClass(); using var fd = fc.GetDefinition();
+                                if (fd.GetSpatialReference() is not { } sr || sr.Name is "Unknown" or "未知") throw new InvalidOperationException("UNKNOWN_CRS: identify the real CRS first");
+                                if (B(r, "requireSelection") && fl.SelectionCount == 0) throw new InvalidOperationException("EMPTY_SELECTION: full-layer fallback is forbidden");
+                            }
+                            return layer;
                         }
-                        return layer;
+                        if (e.TryGetProperty("tableUri", out var tUri)) {
+                            return View().Map.GetStandaloneTablesAsFlattenedList().SingleOrDefault(t => t.URI == tUri.GetString()) ?? throw new ArgumentException("GP table URI not found in active map");
+                        }
+                        if (e.TryGetProperty("geometryJson", out var gJson)) {
+                            var jsonStr = gJson.GetString();
+                            if (string.IsNullOrWhiteSpace(jsonStr)) throw new ArgumentException("geometryJson cannot be empty");
+                            var geom = GeometryEngine.Instance.ImportFromJson(JsonImportFlags.JsonImportDefaults, jsonStr);
+                            if (geom == null || geom.IsEmpty) throw new ArgumentException("Invalid or empty geometryJson");
+                            if (geom.SpatialReference is not { } gSr || gSr.Wkid <= 0 || gSr.Name is "Unknown" or "未知")
+                                throw new InvalidOperationException("UNKNOWN_CRS: geometry must have a valid known spatial reference");
+                            return geom;
+                        }
+                        if (e.TryGetProperty("extent", out var extObj)) {
+                            var xmin = D(extObj, "xmin"); var ymin = D(extObj, "ymin");
+                            var xmax = D(extObj, "xmax"); var ymax = D(extObj, "ymax");
+                            if (xmin > xmax || ymin > ymax) throw new ArgumentException("Extent min coordinates must be <= max");
+                            var wkid = I(extObj, "wkid");
+                            if (wkid <= 0) throw new ArgumentException("Extent wkid must be positive");
+                            var sr = SpatialReferenceBuilder.CreateSpatialReference(wkid);
+                            if (sr == null || sr.Name is "Unknown" or "未知") throw new InvalidOperationException("UNKNOWN_CRS: invalid extent wkid");
+                            return EnvelopeBuilderEx.CreateEnvelope(new Coordinate2D(xmin, ymin), new Coordinate2D(xmax, ymax), sr);
+                        }
+                        if (e.TryGetProperty("spatialReference", out var srObj)) {
+                            var wkid = I(srObj, "wkid");
+                            if (wkid <= 0) throw new ArgumentException("spatialReference wkid must be positive");
+                            var sr = SpatialReferenceBuilder.CreateSpatialReference(wkid);
+                            if (sr == null || sr.Name is "Unknown" or "未知") throw new InvalidOperationException("UNKNOWN_CRS: invalid spatialReference wkid");
+                            return sr;
+                        }
+                        throw new ArgumentException("Unsupported GP parameter object; supported typed objects are layerUri, tableUri, geometryJson, extent, spatialReference");
                     }
-                    return e.ValueKind switch { JsonValueKind.Null => null, JsonValueKind.String => e.GetString(), JsonValueKind.Number => e.GetDouble(), JsonValueKind.True => true, JsonValueKind.False => false,
+                    return e.ValueKind switch { JsonValueKind.Null => null, JsonValueKind.String => e.GetString(), JsonValueKind.Number => e.TryGetInt64(out var n) ? (object)n : e.GetDouble(), JsonValueKind.True => true, JsonValueKind.False => false,
                         JsonValueKind.Array => string.Join(";", e.EnumerateArray().Select(x => x.ToString())), _ => throw new ArgumentException("Unsupported GP parameter") };
                 }
                 return Geoprocessing.MakeValueArray(r.GetProperty("parameters").EnumerateArray().Select(ConvertParameter).ToArray());
@@ -127,9 +184,93 @@ internal static partial class ProTools
                 if (e.Name.Equals("overwriteoutput", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Overwrite is disabled; stage a new output");
                 env.Add(new(e.Name, e.Value.ToString()));
             }
-            var result = await Geoprocessing.ExecuteToolAsync(S(r, "toolName"), prepared, env, cancel.Token, null, GPExecuteToolFlags.GPThread | GPExecuteToolFlags.AddToHistory | GPExecuteToolFlags.RefreshProjectItems);
-            return new { executionStatus = result.IsCanceled ? "cancelled" : result.IsFailed ? "failed" : "succeeded", errorCode = result.ErrorCode, returnValue = result.ReturnValue,
-                messages = result.Messages.Select(m => new { type = m.Type.ToString(), text = m.Text }).ToArray(), warningCount = result.Messages.Count(m => m.Type.ToString().Contains("Warning")), verificationStatus = "unverified", persistenceStatus = "inspect outputs" };
+            GPToolExecuteEventHandler callback = (eventName, data) => {
+                switch (eventName) {
+                    case "OnValidate":
+                        opState.AddEvent("OnValidate", "validating", data?.ToString());
+                        break;
+                    case "OnBeginExecute":
+                        opState.AddEvent("OnBeginExecute", "executing", "Tool execution started");
+                        break;
+                    case "OnProgressPos":
+                        double pos = 0;
+                        if (data is double d) pos = d;
+                        else if (data is int i) pos = i;
+                        else if (data is float f) pos = f;
+                        else if (data != null && double.TryParse(data.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed)) pos = parsed;
+                        opState.AddEvent("OnProgressPos", "executing", progressPos: pos);
+                        break;
+                    case "OnProgressMessage":
+                        opState.AddEvent("OnProgressMessage", "executing", message: data?.ToString());
+                        break;
+                    case "OnMessage":
+                        if (data is IGPMessage msg) opState.AddEvent("OnMessage", "executing", message: msg.Text, messageType: msg.Type.ToString(), errorCode: msg.ErrorCode);
+                        else if (data != null) opState.AddEvent("OnMessage", "executing", message: data.ToString());
+                        break;
+                    case "OnEndExecute":
+                        if (data is IGPResult endResult) {
+                            var status = endResult.IsCanceled ? "cancelled" : endResult.IsFailed ? "failed" : "succeeded";
+                            opState.AddEvent("OnEndExecute", "completed", message: $"Execution finished with status {status}", errorCode: endResult.ErrorCode);
+                        } else opState.AddEvent("OnEndExecute", "completed", message: "Execution finished");
+                        break;
+                    default:
+                        opState.AddEvent(eventName, "executing", data?.ToString());
+                        break;
+                }
+            };
+            var completions = new System.Collections.Concurrent.ConcurrentQueue<(string Id, IGPResult Result)>();
+            var historySubscription = ArcGIS.Desktop.Core.Events.GPExecuteToolEvent.Subscribe(e => {
+                if (!e.IsStarting && e.GPResult != null) completions.Enqueue((e.ID, e.GPResult));
+            });
+            IGPResult result;
+            try {
+                result = await Geoprocessing.ExecuteToolAsync(S(r, "toolName"), prepared, env, cancel.Token, callback, GPExecuteToolFlags.GPThread | GPExecuteToolFlags.AddToHistory | GPExecuteToolFlags.RefreshProjectItems);
+            } finally { ArcGIS.Desktop.Core.Events.GPExecuteToolEvent.Unsubscribe(historySubscription); }
+            opState.IsRunning = false;
+            opState.CompletedUtc = DateTimeOffset.UtcNow.ToString("O");
+            opState.ExecutionStatus = result.IsCanceled ? "cancelled" : result.IsFailed ? "failed" : "succeeded";
+            opState.ErrorCode = result.ErrorCode;
+            opState.ReturnValue = result.ReturnValue;
+            string? executionEventId = null;
+            var exact = completions.Where(e => ReferenceEquals(e.Result, result)).ToArray();
+            if (exact.Length == 1) executionEventId = exact[0].Id;
+            else if (Optional(r, "outputPath") is string expectedOutput && string.Equals(result.ReturnValue, expectedOutput, StringComparison.OrdinalIgnoreCase)) {
+                var matching = completions.Where(e => string.Equals(e.Result.ReturnValue, expectedOutput, StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (matching.Length == 1) executionEventId = matching[0].Id;
+            }
+            // Background execution events use IDs such as Background#1:..., while
+            // persisted Item.ID is a GUID on Pro 3.7. Never label one as the other.
+            string? historyId = null;
+            var correlation = "unavailable";
+            if (Optional(r, "outputPath") is string output && string.Equals(result.ReturnValue, output, StringComparison.OrdinalIgnoreCase)) {
+                for (var attempt = 0; attempt < 10 && historyId == null; attempt++) {
+                    historyId = await QueuedTask.Run(() => {
+                        var matches = Project.Current.GetItems<Item>().OfType<IGPHistoryItem>()
+                            .Where(h => h is Item item && !historyBefore.Contains(item.ID) &&
+                                string.Equals(h.GPResult?.ReturnValue, output, StringComparison.OrdinalIgnoreCase))
+                            .OfType<Item>().ToArray();
+                        return matches.Length == 1 ? matches[0].ID : null;
+                    });
+                    if (historyId == null) await Task.Delay(100);
+                }
+                if (historyId != null) correlation = "new_history_item_with_unique_new_output";
+            }
+            opState.HistoryId = historyId;
+            opState.ExecutionEventId = executionEventId;
+            return new {
+                operationKey = key,
+                executionStatus = opState.ExecutionStatus,
+                errorCode = result.ErrorCode,
+                returnValue = result.ReturnValue,
+                historyId = historyId, executionEventId, historyCorrelation = correlation,
+                messages = result.Messages.Select(m => new { type = m.Type.ToString(), text = m.Text }).ToArray(),
+                warningCount = result.Messages.Count(m => m.Type.ToString().Contains("Warning")),
+                verificationStatus = "unverified",
+                persistenceStatus = "inspect outputs"
+            };
+        } catch (Exception ex) {
+            opState.IsRunning = false; opState.CompletedUtc = DateTimeOffset.UtcNow.ToString("O");
+            opState.ExecutionStatus = "failed"; opState.AddEvent("Exception", "failed", ex.Message); throw;
         } finally { Cancellations.TryRemove(key, out _); }
     }
 }

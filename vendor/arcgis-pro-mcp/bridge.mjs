@@ -3,7 +3,7 @@ import net from 'node:net';
 const queues = new Map();
 
 export function bridge(processId, request) {
-  if (['ping', 'cancel_operation'].includes(request.action)) return connectWithRetry(processId, request);
+  if (['ping', 'cancel_operation','get_operation_events','get_gp_history','get_ui_result'].includes(request.action)) return connectWithRetry(processId, request);
   const previous = queues.get(processId) ?? Promise.resolve();
   const current = previous.catch(() => {}).then(() => connectWithRetry(processId, request));
   queues.set(processId, current);

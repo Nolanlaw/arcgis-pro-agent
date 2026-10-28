@@ -5,8 +5,13 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {createRequire} from 'node:module';
 
 const ROOT=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
-const output=path.join(ROOT,'work/distribution/package');
-const version='0.5.0';
+const outputIndex=process.argv.indexOf('--output');
+if(outputIndex<0||!process.argv[outputIndex+1])throw Error('Use --output <new task-owned package directory>');
+const output=path.resolve(process.argv[outputIndex+1]);
+const version=JSON.parse(await fs.readFile(path.join(ROOT,'package.json'),'utf8')).version;
+const nativeIndex=process.argv.indexOf('--native');
+if(nativeIndex<0||!process.argv[nativeIndex+1])throw Error('Use --native <reviewed Pro connector esriAddinX>');
+const native=path.resolve(process.argv[nativeIndex+1]);
 const require=createRequire(import.meta.url);
 const esbuildPath=require.resolve('esbuild');
 const nodeModules=path.resolve(path.dirname(esbuildPath),'../..');
@@ -41,13 +46,14 @@ for(const relative of ['config.local.json','state','workspace']){
 for(const filename of ['manager.mjs','bootstrap.mjs','windows.ps1','probe-python.py','demo-template.py','demo-geology.py','README.md','THIRD_PARTY_NOTICES.md']){
   await copy('distribution/'+filename,filename.endsWith('.md')?filename:'app/'+filename);
 }
-await put('addin/LocalProConnector.esriAddinX',await fs.readFile(path.join(assets,'addin/LocalProConnector.esriAddinX')));
+await put('addin/LocalProConnector.esriAddinX',await fs.readFile(native));
 await put('runtime/node.exe',await fs.readFile(path.join(assets,'runtime/node.exe')));
 await put('licenses/node-LICENSE.txt',await fs.readFile(path.join(assets,'licenses/node-LICENSE.txt')));
 await copy('LICENSE','LICENSE');
 await copy('VALIDATION.md','VALIDATION.md');
+await copy('AGENT_GUIDE.md','AGENT_GUIDE.md');
 await copy('vendor/arcgis-pro-mcp/LICENSE','licenses/arcgis-pro-mcp-LICENSE.txt');
-for(const file of ['arcpy_worker.py','spatial.py','drillholes.py','cartography.py','sections.py','contacts.py','geology.py','structural_model.py','model_products.py','runtime_tools.py','model_section.py']){
+for(const file of ['arcpy_worker.py','spatial.py','drillholes.py','cartography.py','sections.py','contacts.py','geology.py','structural_model.py','model_products.py','runtime_tools.py','model_section.py','tool_workflows.py','tool_models.py']){
   if(file==='arcpy_worker.py'){
     const source=await fs.readFile(path.join(ROOT,'src',file),'utf8');
     const guard='    import arcpy\n';
@@ -56,6 +62,7 @@ for(const file of ['arcpy_worker.py','spatial.py','drillholes.py','cartography.p
   }else await copy('src/'+file,'src/'+file);
 }
 await tree(path.join(ROOT,'src/drillhole_reuse'),'src/drillhole_reuse');
+await tree(path.join(ROOT,'src/modelbuilder_reuse'),'src/modelbuilder_reuse');
 const depsInfo=Object.fromEntries(['openpyxl','et_xmlfile'].map(name=>[name,{version:assetDependencies.python[name]}]));
 for(const name of Object.keys(depsInfo)){
  await tree(path.join(assets,'python_libs',name),'python_libs/'+name);
@@ -119,6 +126,6 @@ for(const relative of [...selected].sort()){
   const bytes=await fs.readFile(path.join(output,relative));
   files.push({path:relative,bytes:bytes.length,sha256:sha(bytes)});
 }
-await fs.writeFile(path.join(output,'manifest.json'),JSON.stringify({name:'ArcGIS Pro Agent',version,nativeVersion:'0.4.2',protocol:'arcgis-pro-agent/v1',platform:'win-x64',supportedPro:'3.7.x',files},null,2));
+await fs.writeFile(path.join(output,'manifest.json'),JSON.stringify({name:'ArcGIS Pro Agent',version,nativeVersion:'0.6.0',wireVersion:'0.4.2',protocol:'arcgis-pro-agent/v1',platform:'win-x64',supportedPro:'3.7.x',files},null,2));
 await fs.writeFile(path.join(ROOT,'evidence/distribution/build.json'),JSON.stringify({at:new Date().toISOString(),output,version,files:files.length,bytes:files.reduce((s,f)=>s+f.bytes,0),allowlist:[...selected].sort(),excluded:['config.local.json','state/','workspace/','work/','evidence/','personal datasets/projects','host user configuration and logs'],coreSourceModified:true},null,2));
 console.log(JSON.stringify({output,version,files:files.length,logicalBytes:files.reduce((s,f)=>s+f.bytes,0)}));

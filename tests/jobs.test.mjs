@@ -58,6 +58,12 @@ test('lost start response can be reconciled by key; repeated key executes once',
   assert.equal(world.writes, 1);
   assert.equal(e.start({ preparedId: op.preparedId, operationKey: 'once' }).id, first.id);
 });
+test('a failed native read is failed rather than an uncertain write outcome',async t=>{
+  const {e,world}=await setup(t,async()=>{throw new Error('Invalid read expression');});
+  const op=await e.prepare({capabilityId:'get_fields',arguments:{processId:10,layerUri:'unique/layer'},authorizationScope:'read-only failure test'});
+  const job=await terminal(e,e.start({preparedId:op.preparedId,operationKey:'bad-read'}).id);
+  assert.equal(job.state,'failed');assert.equal(job.result.execution_status,'failed');assert.equal(world.writes,0);
+});
 test('same operation key with different content is rejected', async t => {
   const { e, prepare } = await setup(t); const a = await prepare(), b = await prepare({ visible: false });
   e.start({ preparedId: a.preparedId, operationKey: 'same' });

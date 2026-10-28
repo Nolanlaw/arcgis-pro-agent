@@ -9,6 +9,10 @@
 ## 功能
 
 - 查看当前工程、地图、图层和未保存的修改。
+- 在执行中读取 GP 阶段、消息和进度，关联 Pro 中的真实历史记录。
+- 计算 Arcade 表达式，按每行不同数值进行一次事务批改。
+- 对输入副本检查拓扑、添加属性约束，分块读取栅格统计。
+- 生成可编辑的 ModelBuilder `.atbx` 模型，并通过已安装的 ArcPy 验证和执行。
 - 操作地图视图和布局，运行 ArcGIS Pro 地理处理工具。
 - 导入 CSV 或多表 XLSX 钻孔数据，检查字段、孔号、测斜和区间。
 - 生成带 Z/M 的钻孔轨迹和区间几何，按布局模板批量导出 PDF、PNG 和图册。
@@ -20,7 +24,7 @@
 
 需要 Windows x64、已授权的 ArcGIS Pro 3.7（包含 ArcPy）和支持本地 stdio MCP 的 Agent。当前版本已使用 Codex 验证。
 
-1. 从 [v0.5.0](https://github.com/Nolanlaw/arcgis-pro-agent/releases/tag/v0.5.0) 下载 `ArcGIS-Pro-Agent-0.5.0-win-x64.zip`，完整解压到可写目录。当前仓库为私有仓库，需要先接受访问邀请并登录 GitHub。
+1. 从 [v0.6.0](https://github.com/Nolanlaw/arcgis-pro-agent/releases/tag/v0.6.0) 下载 `ArcGIS-Pro-Agent-0.6.0-win-x64.zip`，完整解压到可写目录。当前仓库为私有仓库，需要先接受访问邀请并登录 GitHub。
 2. 保存并关闭 ArcGIS Pro，双击解压目录中的 **安装.cmd**。
 3. 重新打开 Pro 和 Agent，双击 **诊断.cmd**。看到 `CONNECTED` 表示已发现兼容的 Pro 插件。
 4. 在 Agent 中先试着查看当前工程。
@@ -38,6 +42,8 @@
 > 按工程中的布局模板，为指定钻孔导出单页 PDF 和图册。
 
 也可以双击 **运行合成示例.cmd**，用包内合成数据体验导入、轨迹生成和出图。
+
+处理任务时的工具调用顺序见 [Agent 使用说明](AGENT_GUIDE.md)。
 
 ## 工作方式
 

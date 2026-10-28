@@ -22,6 +22,14 @@ try:
         result["install"] = arcpy.GetInstallInfo()
         result["tools"] = sorted(arcpy.ListTools())
         result["environments"] = arcpy.ListEnvironments()
+    elif mode in ('model_create', 'model_inspect'):
+        from tool_models import create_staged_model, inspect_staged_model
+        result.update((create_staged_model if mode == 'model_create' else inspect_staged_model)(request_path.parents[2], request))
+    elif mode in ('raster_statistics', 'dataset_schema', 'schema_clone', 'topology_audit'):
+        from tool_workflows import raster_statistics, inspect_dataset, schema_clone, topology_audit
+        handlers = {'raster_statistics': raster_statistics, 'dataset_schema': inspect_dataset,
+                    'schema_clone': schema_clone, 'topology_audit': topology_audit}
+        result.update(handlers[mode](arcpy, request_path.parents[2], request))
     elif mode in ('gp','command_catalog'):
         from runtime_tools import run_gp, command_catalog
         result.update(run_gp(arcpy,request_path.parents[2],request) if mode=='gp' else command_catalog(arcpy,request.get('query',''),request.get('limit',100)))
@@ -56,10 +64,13 @@ try:
             for name in names:
                 try:
                     params = arcpy.GetParameterInfo(f'{name}_geoagentcustom')
-                    descriptions.append({'name': name, 'parameters': [{'name':p.name,'label':p.displayName,'datatype':str(p.datatype),'direction':p.direction,'required':p.parameterType} for p in params]})
+                    descriptions.append({'name': name, 'parameters': [{'index':i,'name':p.name,'label':p.displayName,'datatype':str(p.datatype),'direction':p.direction,'required':p.parameterType,'multivalue':p.multiValue,'default':p.valueAsText,'dependencies':list(p.parameterDependencies or [])} for i,p in enumerate(params)]})
                 except Exception as exc:
                     descriptions.append({'name':name,'metadataError':str(exc)})
             result['tools'] = descriptions
+            if toolbox.suffix.lower() == '.atbx':
+                from tool_models import inspect_staged_model
+                result['modelGraph'] = inspect_staged_model(root, request)
             result['note'] = 'Toolbox import can execute code as the current user; review toolbox and dependencies. Discovery is not an execution test.'
         else:
             name = request['tool']
@@ -68,7 +79,10 @@ try:
             output = Path(request['outputPath']).resolve()
             if not output.is_relative_to(root) or output.exists() or arcpy.Exists(str(output)):
                 raise ValueError('Toolbox output must be a new staged dataset')
-            gp_result = getattr(module, name)(*request['parameters'])
+            scratch = root / 'workspace' / 'scratch' / request_path.stem
+            scratch.mkdir(parents=True, exist_ok=False)
+            with arcpy.EnvManager(workspace=str(scratch), scratchWorkspace=str(scratch), overwriteOutput=False):
+                gp_result = getattr(module, name)(*request['parameters'])
             if not output.exists() and not arcpy.Exists(str(output)):
                 raise ValueError('Tool returned without creating the declared output')
             result['tool'] = name

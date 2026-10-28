@@ -9,7 +9,8 @@ const output=path.resolve(process.argv[2]||path.join(root,'work/source-export'))
 const markers=process.argv.slice(3);
 try { await fs.lstat(output); throw Error('Choose a new output directory; existing files are preserved'); }
 catch(error){if(error.code!=='ENOENT')throw error;}
-const files=new Set(['LICENSE','package.json','package-lock.json','README.md','BUILD.md','VALIDATION.md','THIRD_PARTY_NOTICES.md']);
+const files=new Set(['LICENSE','package.json','package-lock.json','README.md','BUILD.md','VALIDATION.md','AGENT_GUIDE.md','THIRD_PARTY_NOTICES.md']);
+files.add('docs/mcp-config.example.toml');
 async function select(folder,pattern){
   for(const entry of await fs.readdir(path.join(root,folder),{withFileTypes:true})){
     if(entry.isSymbolicLink())throw Error('Source links require review: '+folder+'/'+entry.name);
@@ -18,6 +19,7 @@ async function select(folder,pattern){
 }
 await select('src',/\.(mjs|py)$/);
 await select('src/drillhole_reuse',/\.py$/);
+await select('src/modelbuilder_reuse',/\.py$|^LICENSE$|^UPSTREAM\.json$/);
 await select('distribution',/\.(mjs|py|ps1|md)$/);
 await select('vendor/arcgis-pro-mcp',/^(LICENSE|server\.mjs|bridge\.mjs|tools\.mjs)$/);
 await select('vendor/arcgis-pro-mcp/addin',/\.(cs|csproj|daml)$/);
@@ -25,6 +27,7 @@ await select('patches',/\.(patch|json)$/);
 await select('examples/extensions',/\.(py|json|md)$/);
 await select('tests',/^(test_.*\.py|.*\.test\.mjs|verify_geology_business\.py|verify_section_pdfs\.py|verify_product_mutations\.py)$/);
 files.add('tests/fixtures/synthetic-toolbox.pyt');
+for(const name of ['prepare_tool_workflows.py','accept_agent_tools.mjs','verify_agent_tools.py'])files.add('tests/'+name);
 for(const name of ['build-share.mjs','record-loop-patch.py','run-drillhole-workflow.mjs','confirm-business-native.mjs','check-share-stdio.mjs','check-share-business.py','check-share-pdf.py','audit-share-package.py','export-source.mjs'])files.add('scripts/'+name);
 const payload=[];
 for(const relative of [...files].sort()){
