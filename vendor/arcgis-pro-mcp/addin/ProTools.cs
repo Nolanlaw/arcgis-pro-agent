@@ -32,7 +32,8 @@ internal static partial class ProTools
         "list_layouts", "export_map", "export_layout", "list_geoprocessing_tools", "run_geoprocessing",
         "update_attributes", "create_feature", "get_project_state", "save_edits", "save_project",
         "inspect_context", "run_gp_generic", "set_editing_enabled", "invoke_command", "get_cim", "set_cim", "save_project_as", "open_gp_tool", "get_ui_result",
-        "get_operation_events", "get_gp_history", "evaluate_arcade", "edit_feature_batch", "add_table", "list_tables"
+        "get_operation_events", "get_gp_history", "evaluate_arcade", "edit_feature_batch", "add_table", "list_tables",
+        "edit_geometry", "query_geometry", "get_snapping", "set_snapping", .. LayoutAuthoringTools.Actions
     ];
 
     internal static async Task<object> ExecuteAsync(JsonElement r)
@@ -40,13 +41,20 @@ internal static partial class ProTools
         var action = S(r, "action");
         if (!Actions.Contains(action)) throw new ArgumentException("Unknown action");
         GuardHandshake(r);
-        if (action == "ping") return new { connected = true, software = "ArcGISPro", protocol = "arcgis-pro-agent/v1", instanceHandle = InstanceHandle, processId = Environment.ProcessId, version = AgentVersion, connectorBuild = "0.6.0", features = new[] { "gp_events", "typed_gp_args", "gp_history", "arcade", "atomic_feature_batch" }, sdkVersion = typeof(Map).Assembly.GetName().Version?.ToString(), actions = Actions, activeOperationKeys = Cancellations.Keys.ToArray() };
+        if (action == "ping") return new { connected = true, software = "ArcGISPro", protocol = "arcgis-pro-agent/v1", instanceHandle = InstanceHandle, processId = Environment.ProcessId, version = AgentVersion, connectorBuild = "0.7.0", features = new[] { "gp_events", "typed_gp_args", "gp_history", "arcade", "atomic_feature_batch", "map_cim", "native_geometry", "layout_authoring", "ui_gp_history_binding" }, sdkVersion = typeof(Map).Assembly.GetName().Version?.ToString(), actions = Actions, activeOperationKeys = Cancellations.Keys.ToArray() };
         if (action == "get_operation_events") return GetOperationEvents(r);
-        if (action == "get_ui_result") return UiResults.TryGetValue(S(r, "uiOperationKey"), out var observed) ? observed : new { state = "not_found" };
+        if (action == "get_ui_result") return await UiToolResult(r);
         if (Project.Current == null) throw new InvalidOperationException("PROJECT_NOT_READY: wait for the project to finish loading");
+        if (LayoutAuthoringTools.Actions.Contains(action)) return await LayoutAuthoringTools.DispatchAsync(action,r);
         if (action == "get_gp_history") return await QueuedTask.Run(() => GetGpHistory(r));
         if (action == "evaluate_arcade") return await QueuedTask.Run(() => EvaluateArcade(r));
         if (action == "edit_feature_batch") return await QueuedTask.Run(() => EditFeatureBatch(r));
+        if (action == "edit_geometry") return await QueuedTask.Run(() => EditGeometry(r));
+        if (action == "query_geometry") return await QueuedTask.Run(()=>QueryGeometry(r));
+        if (action is "get_snapping" or "set_snapping") {
+            await QueuedTask.Run(()=>{if(action=="set_snapping")Guard(r);else GuardProject(r);});
+            return await UI(()=>{GuardProject(r);return Task.FromResult(action=="set_snapping"?SetSnapping(r):SnappingState());});
+        }
         if (action == "list_tables") return await QueuedTask.Run(() => {
             GuardProject(r);
             return (object)new { tables = View().Map.GetStandaloneTablesAsFlattenedList().Select(t => new { name = t.Name, uri = t.URI }).ToArray() };
@@ -62,6 +70,7 @@ internal static partial class ProTools
         if (action == "open_gp_tool") {
             var values = await QueuedTask.Run(() => {
                 Guard(r);
+                BindUiTool(r);
                 return Geoprocessing.MakeValueArray(r.GetProperty("parameters").EnumerateArray().Select(e => e.ValueKind == JsonValueKind.Object && e.TryGetProperty("layerUri", out var uri)
                     ? (object)(View().Map.GetLayersAsFlattenedList().Single(l => l.URI == uri.GetString())) : e.ValueKind == JsonValueKind.Null ? null : (object)e.ToString()).ToArray());
             });
