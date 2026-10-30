@@ -96,6 +96,37 @@ test('graph workflow binds its specification and dataset components before execu
  assert.equal(await fs.access(path.join(root,'new-workflow')).then(()=>true,()=>false),false);
 });
 
+for (const scope of ['common', 'step']) for (const key of ['mask', 'snapRaster']) {
+ test('workflow rejects changed ' + scope + ' ' + key + ' dataset before execution', async t => {
+  const {e,root}=await setup(t);
+  const specPath=path.join(root,'workflow.json');
+  let dataset,changed;
+  if(key==='mask') {
+   dataset=path.join(root,'mask.shp');changed=path.join(root,'mask.dbf');
+   await fs.writeFile(dataset,'mask geometry');
+  } else {
+   const geodatabase=path.join(root,'alignment.gdb');await fs.mkdir(geodatabase);
+   dataset=path.join(geodatabase,'grid');changed=path.join(geodatabase,'a00000001.gdbtable');
+  }
+  await fs.writeFile(changed,'reviewed environment dataset');
+  const step={id:'copy',tool:'CopyRaster_management',parameters:[{input:'raster'},{output:'copy.tif'}],output:'copy.tif'};
+  const raster=path.join(root,'source.tif');await fs.writeFile(raster,'source pixels');
+  const spec={inputs:{raster},steps:[step]};
+  (scope==='common'?spec:step).environment={[key]:dataset};
+  await fs.writeFile(specPath,JSON.stringify(spec));
+  const outputPath=path.join(root,'new-workflow');
+  const op=await e.prepare({capabilityId:'worker.workflow',arguments:{specPath,outputPath},authorizationScope:'owned environment dataset drift test'});
+  await fs.writeFile(changed,'changed while queued');
+  const job=await terminal(e,e.start({preparedId:op.preparedId,operationKey:'environment-drift'}).id);
+  assert.equal(job.result.execution_status,'rejected_before_execution');
+  assert.match(job.result.error,/STALE_INPUT/);
+  assert.equal(await fs.access(outputPath).then(()=>true,()=>false),false);
+  (scope==='common'?spec:step).environment={[key]:path.join(path.dirname(root),'outside-original.tif')};
+  await fs.writeFile(specPath,JSON.stringify(spec));
+  await assert.rejects(e.prepare({capabilityId:'worker.workflow',arguments:{specPath,outputPath},authorizationScope:'reject unstaged environment dataset'}),/Stage workflow inputs/);
+ });
+}
+
 test('lost start response can be reconciled by key; repeated key executes once', async t => {
   const { e, world, prepare } = await setup(t); const op = await prepare();
   const first = e.start({ preparedId: op.preparedId, operationKey: 'once' });

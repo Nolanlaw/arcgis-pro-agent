@@ -254,6 +254,9 @@ export class Engine {
         const specification = JSON.parse(await fs.readFile(args.specPath,'utf8'));
         if (!specification.inputs || typeof specification.inputs !== 'object' || Array.isArray(specification.inputs)) throw new Error('Workflow inputs must be a named object');
         inputs = [args.specPath,...Object.values(specification.inputs)];
+        for (const environment of [specification.environment,...(specification.steps ?? []).map(step=>step.environment)]) {
+          for (const key of ['mask','snapRaster']) if (environment && Object.hasOwn(environment,key)) inputs.push(environment[key]);
+        }
       }
       const files = [];
       const gather = async current => {
