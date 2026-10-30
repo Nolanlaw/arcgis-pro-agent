@@ -17,23 +17,23 @@ MCP 集成检查在本仓库自己的目录下查询一个不存在的稳定作�
 
 ## 重建离线软件目录
 
-完整的 0.5.0 Release 可提供固定版本的 Node、Python 依赖与许可证。原生插件使用本次源码构建并验收的 0.6.0 文件，不从旧资产中替换回来。
+完整的 0.6.0 Release 可提供固定版本的 Node、Python 依赖与许可证。原生插件使用本次源码构建并验收的 0.7.0 文件，不从旧资产中替换回来。
 
 ```powershell
-node scripts/build-share.mjs --assets "C:/GIS/ArcGISProAgent-build-assets" --native "C:/GIS/build/LocalProConnector.esriAddinX" --output "C:/GIS/build/package"
+node scripts/build-share.mjs --assets "C:/GIS/ArcGISProAgent-build-assets" --native "C:/GIS/build/LocalProConnector.esriAddinX" --uia "C:/GIS/build/uia" --output "C:/GIS/build/package"
 ```
 
 脚本先核对资产清单和哈希，再复用固定运行资源和已安装的 esbuild，写入指定软件目录。输出目录必须另行指定，不能使用已安装或运行过的目录。脚本不会安装 ArcGIS、改变共享 Python 环境或修改系统 Node。
 
 输出含 manifest.json 和安装、诊断、钻孔示例、地质示例四个入口。应从这个软件目录创建 ZIP；普通源码 ZIP 不能替代离线安装包。修改依赖或运行资源时，要重新核对其版本、许可和真实行为，不能沿用旧清单冒充新验收。
 
-三维地质功能还需要固定为 LoopStructural 1.9.0 的依赖目录 `python_libs/`。源码目录没有这些依赖时，使用完整的 0.5.0 Release 作为 `--assets`，构建器会复用其中的依赖树。它保留发行包的 `.dist-info`、许可证和局部补丁，不安装到 Pro 的共享环境。`patches/manifest.json` 记录上游与本地修改文件的哈希，构建时会再次核对。
+三维地质功能还需要固定为 LoopStructural 1.9.0 的依赖目录 `python_libs/`。源码目录没有这些依赖时，使用完整的 0.6.0 Release 作为 `--assets`，构建器会复用其中的依赖树。它保留发行包的 `.dist-info`、许可证和局部补丁，不安装到 Pro 的共享环境。`patches/manifest.json` 记录上游与本地修改文件的哈希，构建时会再次核对。
 
 Python 行为检查使用 Pro 3.7 的 Python，运行 `python -m unittest discover -s tests -p "test_*.py"`。源码未准备依赖树时，可仅为这个子进程设置 `PYTHONPATH` 指向解压资产目录中的 `python_libs`。实际验收还应运行地质示例，独立核对 NetCDF 维序/分类、断层位移、方向和垂向基准、剖面坐标、multipatch 闭合与体积、图册页和 Pro 渲染；单元测试与求解器收敛不能代替这些检查。
 
 ## 重建 Pro 原生插件
 
-0.6.0 插件保留 `arcgis-pro-agent/v1` 和 0.4.2 兼容握手，另外通过 `connectorBuild` 与 `features` 报告新增接口。构建需要 .NET 10 SDK 和合法 Pro 3.7 安装：
+0.7.0 插件保留 `arcgis-pro-agent/v1` 和 0.4.2 兼容握手，另外通过 `connectorBuild` 与 `features` 报告新增接口。构建需要 .NET 10 SDK 和合法 Pro 3.7 安装：
 
 ```powershell
 dotnet build vendor/arcgis-pro-mcp/addin/Connector.csproj -c Release -p:ProRoot="C:/Program Files/ArcGIS/Pro"
@@ -42,6 +42,15 @@ dotnet build vendor/arcgis-pro-mcp/addin/Connector.csproj -c Release -p:ProRoot=
 csproj 不复制 Esri 引用程序集。`.esriAddinX` 是一个 ZIP，里面的两个路径必须为 `Config.daml` 和 `Install/ProConnector.dll`。DLL 放在 ZIP 根目录时 Pro 不会装载。不要打包 Esri DLL、调试 PDB、SDK、许可证或宿主配置。新的插件二进制须在匹配 Pro 中实际验收。
 
 原生接入的合成资料由 `tests/prepare_tool_workflows.py` 创建；`tests/accept_agent_tools.mjs` 通过真实 stdio MCP 执行，`tests/verify_agent_tools.py` 独立读取结果。模型生成代码及 Apache-2.0 许可位于 `src/modelbuilder_reuse/`，只适配到现有 worker，不另起桥接服务。
+
+UI Automation 客户端复用 Pro 3.7 所需的 x64 .NET 10 Desktop Runtime，不捆绑另一套 .NET：
+
+```powershell
+dotnet build src/uia-helper/UiaHelper.csproj -c Release -o "C:/GIS/build/uia"
+dotnet "C:/GIS/build/uia/ArcGISAgentUIA.dll" --probe
+```
+
+`--uia` 指向已编译的 DLL、runtimeconfig 和 deps 三个文件所在目录。构建器将它们加入精确清单；0.7 安装包缺少 UIA 或 `gp_workflow.py` 时完整性检查拒绝安装。`--probe` 只核对运行时，不操作桌面。
 
 ## 业务和图件核对
 

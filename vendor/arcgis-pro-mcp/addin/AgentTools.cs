@@ -47,7 +47,7 @@ internal static partial class ProTools
             }
             standaloneTables.Add(new { uri = item.URI, name = item.Name, count = table.GetCount(), fields = columns, trackedRows = rows.Count, rowDigest = rows.Count > 0 ? Hash(JsonSerializer.Serialize(rows)) : null });
         }
-        var editingRelevant = purpose == null || purpose is "update_attributes" or "create_feature" or "edit_feature_batch" or "save_edits" or "set_editing_enabled";
+        var editingRelevant = purpose == null || purpose is "update_attributes" or "create_feature" or "edit_feature_batch" or "edit_geometry" or "save_edits" or "set_editing_enabled";
         var pendingRelevant = purpose == null || purpose is "save_edits" or "save_project";
         var cameraRelevant = purpose == null || purpose is "set_camera" or "zoom_to" or "export_map";
         foreach (var uri in targetUris.Order()) {
@@ -81,7 +81,8 @@ internal static partial class ProTools
             map = map == null ? null : new { uri = map.URI, name = map.Name, type = map.MapType.ToString(), wkid = map.SpatialReference?.Wkid },
             camera = cameraRelevant && MapView.Active?.Camera is { } camera ? CameraInfo(camera) : null,
             layers = layers.Select(l => new { identity = LayerInfo(l), source = SourceInfo(l), definitionDigest = Hash(l.GetDefinition().ToJson()), selectionCount = l is FeatureLayer fl ? fl.SelectionCount : 0 }).ToArray(),
-            layouts = Project.Current.GetItems<ArcGIS.Desktop.Layouts.LayoutProjectItem>().Select(i => new { name = i.Name, uri = i.Path, digest = Hash(i.GetLayout().GetDefinition().ToJson()) }).ToArray(), targets = targetData, tables = standaloneTables
+            layouts = Project.Current.GetItems<ArcGIS.Desktop.Layouts.LayoutProjectItem>().Select(i => new { name = i.Name, uri = i.Path, digest = Hash(i.GetLayout().GetDefinition().ToJson()) }).ToArray(), targets = targetData, tables = standaloneTables,
+            targetMaps = Optional(r,"mapUri") is string targetMap ? Project.Current.GetItems<MapProjectItem>().Select(i=>i.GetMap()).Where(m=>m.URI==targetMap).Select(m=>new{uri=m.URI,digest=Hash(m.GetDefinition().ToJson())}).ToArray() : []
         };
         return new { fingerprint = Hash(JsonSerializer.Serialize(state)), state };
     }
@@ -104,6 +105,15 @@ internal static partial class ProTools
     }
     private static object Cim(JsonElement r, string action)
     {
+        if(Optional(r,"mapUri") is string mapUri) {
+            var map=Project.Current.GetItems<MapProjectItem>().Select(i=>i.GetMap()).SingleOrDefault(m=>m.URI==mapUri)
+                ??throw new ArgumentException("INVALID_REQUEST: Map URI not found");
+            var original=map.GetDefinition().ToJson();
+            if(action=="get_cim")return new {mapUri,cimJson=original,digest=Hash(original)};
+            Confirm(r);
+            map.SetDefinition(CIMObject.FromJson(S(r,"cimJson")) as CIMMap??throw new ArgumentException("INVALID_REQUEST: Expected a CIM map definition"));
+            return new {mapUri,beforeDigest=Hash(original),beforeCimJson=original,afterDigest=Hash(map.GetDefinition().ToJson()),saved=false};
+        }
         if (Optional(r, "layoutUri") is string layoutUri) {
             var item = Project.Current.GetItems<ArcGIS.Desktop.Layouts.LayoutProjectItem>().SingleOrDefault(i => i.Path == layoutUri) ?? throw new ArgumentException("Layout URI not found");
             var layout = item.GetLayout(); var original = layout.GetDefinition().ToJson();

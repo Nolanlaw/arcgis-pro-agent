@@ -12,6 +12,9 @@ const version=JSON.parse(await fs.readFile(path.join(ROOT,'package.json'),'utf8'
 const nativeIndex=process.argv.indexOf('--native');
 if(nativeIndex<0||!process.argv[nativeIndex+1])throw Error('Use --native <reviewed Pro connector esriAddinX>');
 const native=path.resolve(process.argv[nativeIndex+1]);
+const uiaIndex=process.argv.indexOf('--uia');
+if(uiaIndex<0||!process.argv[uiaIndex+1])throw Error('Use --uia <reviewed UIA helper build directory>; see BUILD.md');
+const uia=path.resolve(process.argv[uiaIndex+1]);
 const require=createRequire(import.meta.url);
 const esbuildPath=require.resolve('esbuild');
 const nodeModules=path.resolve(path.dirname(esbuildPath),'../..');
@@ -47,13 +50,20 @@ for(const filename of ['manager.mjs','bootstrap.mjs','windows.ps1','probe-python
   await copy('distribution/'+filename,filename.endsWith('.md')?filename:'app/'+filename);
 }
 await put('addin/LocalProConnector.esriAddinX',await fs.readFile(native));
+await copy('src/uia_client.mjs','src/uia_client.mjs');
+for(const filename of ['ArcGISAgentUIA.dll','ArcGISAgentUIA.runtimeconfig.json','ArcGISAgentUIA.deps.json']){
+  const source=path.join(uia,filename),stat=await fs.lstat(source);
+  if(!stat.isFile()||stat.isSymbolicLink())throw Error('Expected a regular UIA build artifact: '+source);
+  await put('runtime/uia/'+filename,await fs.readFile(source));
+}
 await put('runtime/node.exe',await fs.readFile(path.join(assets,'runtime/node.exe')));
 await put('licenses/node-LICENSE.txt',await fs.readFile(path.join(assets,'licenses/node-LICENSE.txt')));
 await copy('LICENSE','LICENSE');
 await copy('VALIDATION.md','VALIDATION.md');
 await copy('AGENT_GUIDE.md','AGENT_GUIDE.md');
+await copy('CAPABILITIES.md','CAPABILITIES.md');
 await copy('vendor/arcgis-pro-mcp/LICENSE','licenses/arcgis-pro-mcp-LICENSE.txt');
-for(const file of ['arcpy_worker.py','spatial.py','drillholes.py','cartography.py','sections.py','contacts.py','geology.py','structural_model.py','model_products.py','runtime_tools.py','model_section.py','tool_workflows.py','tool_models.py']){
+for(const file of ['arcpy_worker.py','spatial.py','drillholes.py','cartography.py','sections.py','contacts.py','geology.py','structural_model.py','model_products.py','runtime_tools.py','model_section.py','tool_workflows.py','tool_models.py','gp_workflow.py']){
   if(file==='arcpy_worker.py'){
     const source=await fs.readFile(path.join(ROOT,'src',file),'utf8');
     const guard='    import arcpy\n';
@@ -63,6 +73,7 @@ for(const file of ['arcpy_worker.py','spatial.py','drillholes.py','cartography.p
 }
 await tree(path.join(ROOT,'src/drillhole_reuse'),'src/drillhole_reuse');
 await tree(path.join(ROOT,'src/modelbuilder_reuse'),'src/modelbuilder_reuse');
+await tree(path.join(ROOT,'examples/skilled-user'),'examples/skilled-user');
 const depsInfo=Object.fromEntries(['openpyxl','et_xmlfile'].map(name=>[name,{version:assetDependencies.python[name]}]));
 for(const name of Object.keys(depsInfo)){
  await tree(path.join(assets,'python_libs',name),'python_libs/'+name);
@@ -98,7 +109,7 @@ for(const entry of entrypoints){
       const guard='if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url))';
       if(!source.includes(guard))throw Error('Upstream imported-entry guard changed; review before bundling');
       return {contents:source.replace(guard,'if (false)'),loader:'js'};
-    });build.onLoad({filter:/[\\/]src[\\/]mcp\.mjs$/},async args=>({contents:(await fs.readFile(args.path,'utf8')).replace("version: '0.3.0'","version: '"+version+"'"),loader:'js'}));}}]});
+    });}}]});
   await put(entry,result.outputFiles[0].contents);
   for(const input of Object.keys(result.metafile.inputs)){
     const pieces=input.replaceAll('\\','/').split('node_modules/');
@@ -126,6 +137,6 @@ for(const relative of [...selected].sort()){
   const bytes=await fs.readFile(path.join(output,relative));
   files.push({path:relative,bytes:bytes.length,sha256:sha(bytes)});
 }
-await fs.writeFile(path.join(output,'manifest.json'),JSON.stringify({name:'ArcGIS Pro Agent',version,nativeVersion:'0.6.0',wireVersion:'0.4.2',protocol:'arcgis-pro-agent/v1',platform:'win-x64',supportedPro:'3.7.x',files},null,2));
+await fs.writeFile(path.join(output,'manifest.json'),JSON.stringify({name:'ArcGIS Pro Agent',version,nativeVersion:version,wireVersion:'0.4.2',protocol:'arcgis-pro-agent/v1',platform:'win-x64',supportedPro:'3.7.x',files},null,2));
 await fs.writeFile(path.join(ROOT,'evidence/distribution/build.json'),JSON.stringify({at:new Date().toISOString(),output,version,files:files.length,bytes:files.reduce((s,f)=>s+f.bytes,0),allowlist:[...selected].sort(),excluded:['config.local.json','state/','workspace/','work/','evidence/','personal datasets/projects','host user configuration and logs'],coreSourceModified:true},null,2));
 console.log(JSON.stringify({output,version,files:files.length,logicalBytes:files.reduce((s,f)=>s+f.bytes,0)}));

@@ -9,6 +9,7 @@
 - Windows 64 位。
 - 已安装并授权的 ArcGIS Pro 3.7，且 ArcPy 可用。
 - 支持本地 stdio MCP 的 Agent。安装器可尝试配置 Codex CLI；其他 Agent 可按下文手动接入。
+- Pro 3.7 所需的 x64 .NET 10 Desktop Runtime；诊断会实际启动 UIA 客户端的零操作探针。
 - 一个可写的解压目录。ArcGIS Pro、许可证和 Agent 的模型账号需要自行准备。
 
 ## 安装
@@ -39,7 +40,7 @@
 
 > 根据已确认的岩性分层、地质接触点和建模范围，生成三维地质体素模型，并沿指定测线切出剖面。
 
-日常操作通过 ArcGIS Pro 插件和 ArcPy API 完成，不需要模拟鼠标键盘。普通网页聊天需要借助支持本机 MCP 的客户端才能连接。
+日常数据处理和工程编辑通过 ArcGIS Pro 插件和 ArcPy API 完成。没有程序接口的面板可以使用包内 UI Automation，焦点输入会短暂占用本机界面。普通网页聊天需要借助支持本机 MCP 的客户端才能连接。
 
 ## 运行示例
 
@@ -83,7 +84,9 @@ Agent 可通过 `describe_capability` 查询 `worker.geology_model` 的输入格
 
 0.6.0 增加原生 GP 在途进度、真实历史项关联、类型参数、Arcade 和异值事务批改；后台还提供字段与属性规则副本、拓扑质检、分块栅格统计，以及可编辑 ModelBuilder 模型。调用顺序和输入范围见同目录的 `AGENT_GUIDE.md`。
 
-工具目录会按本机 Pro 与工具箱签名恢复缓存。首次使用或签名改变后，让 Agent 重新执行一次 `worker.catalog`。新增接口需要 0.6.0 插件；兼容握手保留为 0.4.2，实际构建版本看诊断中的 `connectorBuild`。
+0.7.0 增加原生几何编辑、捕捉读写、新建地图与布局、元素编辑和地图 CIM；后台 GP 配方支持分支、多输入和栅格。UI Automation 改为独立客户端，原生 GP 面板的参数提交和完成历史分开核对。表格、数据库关系、栅格代数、时序栅格及两页地图系列示例位于 `examples/skilled-user/`。
+
+工具目录会按本机 Pro 与工具箱签名恢复缓存。首次使用或签名改变后，让 Agent 重新执行一次 `worker.catalog`。新增接口需要 0.7.0 插件；兼容握手保留为 0.4.2，实际构建版本看诊断中的 `connectorBuild`。
 
 从旧版升级时，请解压到新目录并保留旧目录中的资料。保存、关闭 Pro 后，在 Add-In Manager 检查旧插件并更换；Agent 中只切换这一个 MCP 连接。安装器遇到不同同名项会保留它并报告冲突。
 
@@ -110,6 +113,7 @@ Agent 可通过 `describe_capability` 查询 `worker.geology_model` 的输入格
 | `PRO_NOT_READY` | 检查 Pro 路径、版本、ArcPy 和许可；自定义路径可按下文指定。 |
 | `PRO_RUNNING` | 首次安装插件前，保存工程并关闭 Pro。 |
 | `ADDIN_CONFLICT` / `MCP_NAME_CONFLICT` | 已有不同配置；先在 Pro 或 Agent 中检查需要保留的安装。 |
+| `UIA_HELPER_UNAVAILABLE` | 检查 x64 .NET 10 Desktop Runtime 和完整解压的 UIA 客户端；无需重装共享 Python 环境。 |
 | `PACKAGE_INTEGRITY_FAILED` | 文件缺失或校验不一致；从原 ZIP 重新解压。 |
 
 单位的 Pro 插件加载策略、ArcGIS Pro 及扩展工具许可仍然适用。遇到签名或加载限制时，请联系相应管理员。

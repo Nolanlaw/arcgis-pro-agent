@@ -46,7 +46,7 @@ def create_staged_model(root, request):
     if not result.get('ok'):
         raise ValueError(result.get('error', 'Model creation failed'))
     return {**result['data'], 'outputs': [str(output)], 'verification_status': 'unverified',
-            'note': 'Generated editable .atbx graph; installed ImportToolbox and actual model execution must be checked separately. Only the supported linear feature-class pattern is admitted.'}
+            'note': 'Generated editable .atbx graph; installed ImportToolbox and actual model execution must be checked separately. Feature-class, table and raster intermediate datasets are admitted; multi-input reference wiring remains explicitly checked.'}
 
 
 def inspect_staged_model(root, request):

@@ -22,6 +22,13 @@ try:
         result["install"] = arcpy.GetInstallInfo()
         result["tools"] = sorted(arcpy.ListTools())
         result["environments"] = arcpy.ListEnvironments()
+    elif mode == 'workflow':
+        from gp_workflow import run_workflow, WorkflowFailure
+        try:
+            result.update(run_workflow(arcpy, request_path.parents[2], request))
+        except WorkflowFailure as exc:
+            result.update(outputs=[request['outputPath']], workflowReport=exc.report_path)
+            raise
     elif mode in ('model_create', 'model_inspect'):
         from tool_models import create_staged_model, inspect_staged_model
         result.update((create_staged_model if mode == 'model_create' else inspect_staged_model)(request_path.parents[2], request))

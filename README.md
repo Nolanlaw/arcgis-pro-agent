@@ -13,7 +13,10 @@
 - 计算 Arcade 表达式，按每行不同数值进行一次事务批改。
 - 对输入副本检查拓扑、添加属性约束，分块读取栅格统计。
 - 生成可编辑的 ModelBuilder `.atbx` 模型，并通过已安装的 ArcPy 验证和执行。
-- 操作地图视图和布局，运行 ArcGIS Pro 地理处理工具。
+- 新建地图、三维场景和布局，添加地图框、文字和图例，修改地图与布局 CIM。
+- 读回当前几何，执行修改、分割、重塑、合并和删除；临时捕捉设置可读回并恢复。
+- 执行带分支、多输入和栅格中间结果的 GP 工作流，保留每一步结果及失败现场。
+- 通过独立 UI Automation 客户端操作有标准控件的原生面板，读取实际任务状态。
 - 导入 CSV 或多表 XLSX 钻孔数据，检查字段、孔号、测斜和区间。
 - 生成带 Z/M 的钻孔轨迹和区间几何，按布局模板批量导出 PDF、PNG 和图册。
 - 根据接触点、方向观测及明确的断层和地层关系，生成多套地层、不整合与褶皱模型。
@@ -24,7 +27,7 @@
 
 需要 Windows x64、已授权的 ArcGIS Pro 3.7（包含 ArcPy）和支持本地 stdio MCP 的 Agent。当前版本已使用 Codex 验证。
 
-1. 从 [v0.6.0](https://github.com/Nolanlaw/arcgis-pro-agent/releases/tag/v0.6.0) 下载 `ArcGIS-Pro-Agent-0.6.0-win-x64.zip`，完整解压到可写目录。当前仓库为私有仓库，需要先接受访问邀请并登录 GitHub。
+1. 从 [v0.7.0](https://github.com/Nolanlaw/arcgis-pro-agent/releases/tag/v0.7.0) 下载 `ArcGIS-Pro-Agent-0.7.0-win-x64.zip`，完整解压到可写目录。当前仓库为私有仓库，需要先接受访问邀请并登录 GitHub。
 2. 保存并关闭 ArcGIS Pro，双击解压目录中的 **安装.cmd**。
 3. 重新打开 Pro 和 Agent，双击 **诊断.cmd**。看到 `CONNECTED` 表示已发现兼容的 Pro 插件。
 4. 在 Agent 中先试着查看当前工程。
@@ -51,9 +54,11 @@
 Agent → MCP 服务 → ArcGIS Pro 插件 / ArcPy
 ```
 
-插件负责与当前 Pro 工程交互，ArcPy 负责数据处理和制图任务。日常操作通过 API 完成，不需要模拟鼠标键盘。
+插件负责与当前 Pro 工程交互，ArcPy 负责数据处理和制图任务。常规数据处理和工程编辑通过 API 完成。缺少程序接口的面板可使用包内 UI Automation；需要输入焦点时会占用本机界面。
 
 程序以当前 Windows 用户的权限运行。处理真实资料前，请核对工程、坐标系、单位和输出目录，并保留 Agent 的工具确认。
+
+当前验收覆盖具体流程，见 [能力与限制](CAPABILITIES.md) 和 [验证记录](VALIDATION.md)。本项目未逐项验证 ArcGIS 的全部工具、所有向导和第三方插件。
 
 ## 开发
 

@@ -10,6 +10,30 @@ from tool_models import create_staged_model, inspect_staged_model
 
 
 class ModelToolBehavior(unittest.TestCase):
+    def test_table_and_raster_intermediates_are_admitted_after_real_type_probes(self):
+        for datatype, tool, inp, out, expected in [
+            ('table', 'management.CopyRows', 'in_rows', 'out_table', 'DETable'),
+            ('raster', 'management.CopyRaster', 'in_raster', 'out_rasterdataset', 'DERasterDataset')]:
+            with self.subTest(datatype=datatype), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                spec = {'toolboxLabel': 'Typed model', 'modelName': 'CopyTwice',
+                        'parameters': [{'name': 'source', 'datatype': datatype},
+                                       {'name': 'result', 'datatype': datatype, 'direction': 'Output'}],
+                        'steps': [{'tool': tool, 'params': {inp: '{{source}}'},
+                                   'output_param': out, 'output_datatype': datatype},
+                                  {'tool': tool, 'params': {inp: '{{step1}}'},
+                                   'output_param': out, 'output': '{{result}}'}]}
+                source = root / 'spec.json'
+                source.write_text(json.dumps(spec), encoding='utf-8')
+                toolbox = root / 'typed.atbx'
+                create_staged_model(root, {'specPath': str(source), 'outputPath': str(toolbox)})
+                import zipfile
+                with zipfile.ZipFile(toolbox) as archive:
+                    graph = json.loads(archive.read('CopyTwice.tool/tool.model'))
+                typed = [v for v in graph['variables'] if v.get('intermediate') == 'true']
+                self.assertEqual(len(typed), 1)
+                self.assertEqual(typed[0]['datatype']['type'], expected)
+
     def spec(self):
         return {'toolboxLabel': 'Agent workflow', 'modelName': 'BufferTwice',
                 'parameters': [{'name': 'features', 'datatype': 'feature_class'},
