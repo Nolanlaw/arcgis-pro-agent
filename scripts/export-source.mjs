@@ -11,6 +11,7 @@ try { await fs.lstat(output); throw Error('Choose a new output directory; existi
 catch(error){if(error.code!=='ENOENT')throw error;}
 const files=new Set(['LICENSE','package.json','package-lock.json','README.md','BUILD.md','VALIDATION.md','AGENT_GUIDE.md','THIRD_PARTY_NOTICES.md']);
 files.add('docs/mcp-config.example.toml');
+files.add('CAPABILITIES.md');
 async function select(folder,pattern){
   for(const entry of await fs.readdir(path.join(root,folder),{withFileTypes:true})){
     if(entry.isSymbolicLink())throw Error('Source links require review: '+folder+'/'+entry.name);
@@ -18,6 +19,7 @@ async function select(folder,pattern){
   }
 }
 await select('src',/\.(mjs|py)$/);
+await select('src/uia-helper',/\.(cs|csproj)$/);
 await select('src/drillhole_reuse',/\.py$/);
 await select('src/modelbuilder_reuse',/\.py$|^LICENSE$|^UPSTREAM\.json$/);
 await select('distribution',/\.(mjs|py|ps1|md)$/);
@@ -25,6 +27,7 @@ await select('vendor/arcgis-pro-mcp',/^(LICENSE|server\.mjs|bridge\.mjs|tools\.m
 await select('vendor/arcgis-pro-mcp/addin',/\.(cs|csproj|daml)$/);
 await select('patches',/\.(patch|json)$/);
 await select('examples/extensions',/\.(py|json|md)$/);
+await select('examples/skilled-user',/\.(py|json|md)$/);
 await select('tests',/^(test_.*\.py|.*\.test\.mjs|verify_geology_business\.py|verify_section_pdfs\.py|verify_product_mutations\.py)$/);
 files.add('tests/fixtures/synthetic-toolbox.pyt');
 for(const name of ['prepare_tool_workflows.py','accept_agent_tools.mjs','verify_agent_tools.py'])files.add('tests/'+name);

@@ -38,6 +38,8 @@ try{
  if(process.argv.includes('--require-pro'))assert.ok(result.structuredContent.instances.some(instance=>instance.compatible&&instance.connectorBuild===manifest.nativeVersion));
  const model=await request('tools/call',{name:'describe_capability',arguments:{capabilityId:'worker.geology_model'}});
  assert.ok(!model.isError&&JSON.stringify(model).includes('validationPoints'),'Structural model input contract missing');
+ for(const id of ['worker.workflow','query_geometry','create_layout','layout_add_legend','ui_snapshot','ui_action']){const d=await request('tools/call',{name:'describe_capability',arguments:{capabilityId:id}});assert.ok(!d.isError&&d.structuredContent.schema,'Missing bundled capability '+id);}
+ const mapCim=await request('tools/call',{name:'describe_capability',arguments:{capabilityId:'get_cim'}});assert.ok(mapCim.structuredContent.schema.properties.mapUri,'Map CIM contract missing');
  const authored=await request('tools/call',{name:'describe_capability',arguments:{capabilityId:'worker.model_create'}});
  assert.ok(!authored.isError&&authored.structuredContent.modelSpecFile.example.steps.length,'ModelBuilder JSON contract missing');
  console.log(JSON.stringify({status:'passed',serverInfo:initialized.serverInfo,tools:names,compatibleInstances:result.structuredContent.instances.filter(i=>i.compatible).map(i=>({processId:i.processId,instanceHandle:i.instanceHandle})),stderr}));
