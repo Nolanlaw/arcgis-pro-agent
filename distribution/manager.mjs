@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath, pathToFileURL} from 'node:url';
+import {probeUIA} from '../src/uia_client.mjs';
 
 const exec = promisify(execFile);
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -54,7 +55,8 @@ export async function detectEnvironment(root, {windows=windowsInfo,inspect=inspe
       if(!/^3\.7(?:\.|$)/.test(probe.version)||!/^3\.7(?:\.|$)/.test(probe.arcpyVersion))throw Error('UNSUPPORTED_PRO_VERSION: this release is validated for Pro 3.7');
       if(!probe.product||/NotInitialized|Unavailable|NotLicensed/i.test(probe.product))throw Error('ARCPY_LICENSE_UNAVAILABLE: open and license ArcGIS Pro before using the worker');
       if(!probe.openpyxl)throw Error('XLSX_DEPENDENCY_MISSING: package python_libs is incomplete');
-      return {packageRoot:root,node,proRoot:installation,proPython,discoverySource:candidate.source,probe,windows:facts};
+      const uia=await exists(path.join(root,'runtime/uia/ArcGISAgentUIA.dll'))?await probeUIA(root):null;
+      return {packageRoot:root,node,proRoot:installation,proPython,discoverySource:candidate.source,probe,uia,windows:facts};
     }catch(error){failures.push({source:candidate.source,error:error.message});}
   }
   throw Error('PRO_NOT_READY: '+(failures.length?JSON.stringify(failures):'No Pro installation found in HKCU/HKLM, running processes or standard locations. Start Pro or use --pro-root <installation>.'));
@@ -62,6 +64,8 @@ export async function detectEnvironment(root, {windows=windowsInfo,inspect=inspe
 export async function verifyIntegrity(root) {
   const manifest=await readJson(path.join(root,'manifest.json'));
   const required=['runtime/node.exe','addin/LocalProConnector.esriAddinX','app/bootstrap.mjs','app/manager.mjs','src/mcp.mjs','src/daemon.mjs','src/arcpy_worker.py'];
+  const [major,minor]=String(manifest.version).split('.').map(Number);
+  if(major>0||minor>=7)required.push('src/gp_workflow.py','src/uia_client.mjs','runtime/uia/ArcGISAgentUIA.dll','runtime/uia/ArcGISAgentUIA.runtimeconfig.json','runtime/uia/ArcGISAgentUIA.deps.json');
   if(!Array.isArray(manifest.files)||required.some(p=>!manifest.files.some(f=>f.path===p)))throw Error('PACKAGE_MANIFEST_INCOMPLETE');
   for(const file of manifest.files){
     const full=path.resolve(root,file.path);
