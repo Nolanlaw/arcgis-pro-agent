@@ -7,6 +7,39 @@ import { randomUUID } from 'node:crypto';
 import { Engine } from '../src/engine.mjs';
 
 const delay = ms => new Promise(r => setTimeout(r, ms));
+
+test('a slow external UIA read does not hold the native SDK resource',async t=>{
+ const {e,world,prepare}=await setup(t,async(w,r)=>{if(r.action==='set_visibility'){w.writes++;return {_bridge:{instanceHandle:'10:started'}};}throw Error('UIA must not enter the native pipe');});
+ let release;const gate=new Promise(r=>{release=r;});
+ e.uia={ready:async()=>{},request:async()=>{await gate;return {_ui:{instanceHandle:'10:started'},nodes:[]};}};
+ const snapshot=await e.prepare({capabilityId:'ui_snapshot',arguments:{processId:10},authorizationScope:'bound UI read'});
+ const slow=e.start({preparedId:snapshot.preparedId,operationKey:'external-ui-read'});while(e.get(slow.id).state!=='running')await delay(2);
+ const native=e.start({preparedId:(await prepare()).preparedId,operationKey:'native-while-ui-read'});
+ for(let i=0;i<60&&world.writes===0;i++)await delay(2);
+ const writes=world.writes;release();await terminal(e,slow.id);await terminal(e,native.id);
+ assert.equal(writes,1,'SDK operation must finish before UIA read is released');
+});
+
+test('external UI actions recheck SDK context and never execute a stale plan',async t=>{
+ const {e,world}=await setup(t);let calls=0;e.uia={ready:async()=>{},request:async()=>{calls++;throw Error('Should not invoke');}};
+ const op=await e.prepare({capabilityId:'ui_action',arguments:{processId:10,snapshotId:'snapshot',elementId:'7',verb:'invoke',confirm:true},authorizationScope:'explicit own control'});
+ world.revision='new project state';const job=await terminal(e,e.start({preparedId:op.preparedId,operationKey:'stale-external-ui'}).id);
+ assert.equal(job.result.execution_status,'rejected_before_execution');assert.equal(calls,0);
+});
+
+test('geometry edits bind explicit target rows and refuse a changed context before writing',async t=>{
+ const {e,world}=await setup(t);
+ const original=e.invoke;
+ e.invoke=async(pid,r)=>r.action==='ping'?{software:'ArcGISPro',protocol:'arcgis-pro-agent/v1',version:'0.4.2',actions:['edit_geometry']}:original(pid,r);
+ const args={processId:10,layerUri:'unique/layer',mode:'split',objectIds:['1'],geometryJson:'{"paths":[[[0,0],[1,1]]],"spatialReference":{"wkid":26909}}',confirm:true};
+ const op=await e.prepare({capabilityId:'edit_geometry',arguments:args,authorizationScope:'only a task-owned feature'});
+ assert.deepEqual(op.args.objectIds,['1']);
+ world.revision='later geometry';
+ const job=await terminal(e,e.start({preparedId:op.preparedId,operationKey:'geometry-stale'}).id);
+ assert.equal(job.result.execution_status,'rejected_before_execution');assert.equal(world.writes,0);
+ await assert.rejects(e.prepare({capabilityId:'edit_geometry',arguments:{...args,objectIds:['1','1']},authorizationScope:'duplicate targets'}),/unique|Duplicate/);
+ await assert.rejects(e.prepare({capabilityId:'edit_geometry',arguments:{...args,mode:'merge',objectIds:['1']},authorizationScope:'invalid merge'}),/merge|Merge/);
+});
 async function terminal(e, id) {
   for (let n = 0; n < 200; n++) { const j = e.get(id); if (!['queued', 'running', 'cancel_requested'].includes(j.state)) { while (e.active.size) await delay(2); return j; } await delay(5); }
   throw new Error('Job did not terminate');
@@ -47,6 +80,20 @@ test('background GP rejects source-coordinate defaulting and absolute paths outs
  await assert.rejects(prepare('Project_management',[path.join(root,'in.shp'),outputPath]),/USE_CHECKED_REPROJECT/);
  await assert.rejects(prepare('Buffer_analysis',['C:\\original-data\\source.shp',outputPath,'10 Meters']),/Stage absolute file/);
  await assert.rejects(prepare('CopyFeatures_management',[path.join(root,'in.shp')]),/outputPath must occur/);
+});
+
+test('graph workflow binds its specification and dataset components before execution',async t=>{
+ const {e,root}=await setup(t);
+ const input=path.join(root,'points.shp'),dbf=path.join(root,'points.dbf'),specPath=path.join(root,'workflow.json');
+ await fs.writeFile(input,'geometry');await fs.writeFile(dbf,'reviewed rows');
+ await fs.writeFile(specPath,JSON.stringify({inputs:{points:input},steps:[]}));
+ const op=await e.prepare({capabilityId:'worker.workflow',arguments:{specPath,outputPath:path.join(root,'new-workflow')},authorizationScope:'owned graph workflow input binding'});
+ assert.deepEqual(new Set(op.args.inputDigests.map(x=>x.path)),new Set([specPath,input,dbf]));
+ await fs.writeFile(dbf,'changed rows');
+ const job=await terminal(e,e.start({preparedId:op.preparedId,operationKey:'workflow-source-drift'}).id);
+ assert.equal(job.result.execution_status,'rejected_before_execution');
+ assert.match(job.result.error,/STALE_INPUT/);
+ assert.equal(await fs.access(path.join(root,'new-workflow')).then(()=>true,()=>false),false);
 });
 
 test('lost start response can be reconciled by key; repeated key executes once', async t => {

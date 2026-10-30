@@ -54,6 +54,14 @@ test('an empty integrity manifest cannot authorize an incomplete installation',a
   await assert.rejects(verifyIntegrity(root),/PACKAGE_MANIFEST_INCOMPLETE/);
 });
 
+test('a 0.7 package cannot omit the workflow and UIA components',async()=>{
+  const {root}=await configurableFixture();
+  const file=path.join(root,'manifest.json'),manifest=JSON.parse(await fs.readFile(file,'utf8'));
+  manifest.version='0.7.0';
+  await fs.writeFile(file,JSON.stringify(manifest));
+  await assert.rejects(verifyIntegrity(root),/PACKAGE_MANIFEST_INCOMPLETE/);
+});
+
 test('a running Pro blocks first real-profile installation and existing mismatched packages are preserved',async()=>{
   const root=await temporary('unit busy '),documents=path.join(root,'Documents');
   await fs.mkdir(path.join(root,'addin'),{recursive:true});await fs.writeFile(path.join(root,'addin/LocalProConnector.esriAddinX'),'new-package');
