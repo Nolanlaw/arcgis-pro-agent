@@ -1,14 +1,56 @@
 """Behavior contracts for bounded raster reads and staged geodatabase work."""
 from pathlib import Path
+from contextlib import nullcontext
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from tool_workflows import Moments, checked_environment, validate_schema, new_output
+from runtime_tools import run_gp
 
 
 class ToolWorkflowBehavior(unittest.TestCase):
+    def gp_fixture(self, execute):
+        return SimpleNamespace(ListTools=lambda: ['Times_sa'], Exists=lambda value: Path(value).exists(),
+            GetParameterInfo=lambda tool: [SimpleNamespace(direction=value) for value in ['Input', 'Input', 'Output']],
+            EnvManager=lambda **values: nullcontext(), gp=SimpleNamespace(Times_sa=execute))
+
+    def test_installed_gp_tool_without_top_level_arcpy_alias_runs_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            output = root / 'result.tif'
+            calls = []
+            def execute(*parameters):
+                calls.append(parameters)
+                output.write_bytes(b'computed raster')
+                return SimpleNamespace(getMessages=lambda: 'actual GP messages')
+            result = run_gp(self.gp_fixture(execute), root,
+                {'tool': 'Times_sa', 'parameters': [str(root / 'source.tif'), 2, str(output)], 'outputPath': str(output)})
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(output.read_bytes(), b'computed raster')
+            self.assertEqual(result['toolMessages'], 'actual GP messages')
+
+    def test_gp_execution_attribute_error_does_not_retry_another_entry(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            output = root / 'partial.tif'
+            calls = []
+            def fallback(*parameters):
+                calls.append('fallback')
+                raise AssertionError('A partially executed tool must not be replayed')
+            def execute(*parameters):
+                calls.append('primary')
+                output.write_bytes(b'partial output')
+                raise AttributeError('internal tool failure')
+            arcpy = self.gp_fixture(fallback)
+            arcpy.Times_sa = execute
+            with self.assertRaisesRegex(AttributeError, 'internal tool failure'):
+                run_gp(arcpy, root, {'tool': 'Times_sa', 'parameters': [str(root / 'source.tif'), 2, str(output)], 'outputPath': str(output)})
+            self.assertEqual(calls, ['primary'])
+            self.assertEqual(output.read_bytes(), b'partial output')
+
     def test_streaming_statistics_preserve_zero_and_ignore_only_declared_nodata(self):
         stats = Moments()
         stats.add([0, 1, -9999, 2], nodata=-9999)
