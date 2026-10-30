@@ -12,6 +12,9 @@ const version=JSON.parse(await fs.readFile(path.join(ROOT,'package.json'),'utf8'
 const nativeIndex=process.argv.indexOf('--native');
 if(nativeIndex<0||!process.argv[nativeIndex+1])throw Error('Use --native <reviewed Pro connector esriAddinX>');
 const native=path.resolve(process.argv[nativeIndex+1]);
+const nativeMetadata=await fs.readFile(path.join(ROOT,'vendor/arcgis-pro-mcp/addin/Config.daml'),'utf8');
+const nativeVersion=/<AddInInfo\b[^>]*\bversion="([^"]+)"/.exec(nativeMetadata)?.[1];
+if(!nativeVersion)throw Error('Missing native connector version in Config.daml');
 const uiaIndex=process.argv.indexOf('--uia');
 if(uiaIndex<0||!process.argv[uiaIndex+1])throw Error('Use --uia <reviewed UIA helper build directory>; see BUILD.md');
 const uia=path.resolve(process.argv[uiaIndex+1]);
@@ -137,6 +140,6 @@ for(const relative of [...selected].sort()){
   const bytes=await fs.readFile(path.join(output,relative));
   files.push({path:relative,bytes:bytes.length,sha256:sha(bytes)});
 }
-await fs.writeFile(path.join(output,'manifest.json'),JSON.stringify({name:'ArcGIS Pro Agent',version,nativeVersion:version,wireVersion:'0.4.2',protocol:'arcgis-pro-agent/v1',platform:'win-x64',supportedPro:'3.7.x',files},null,2));
+await fs.writeFile(path.join(output,'manifest.json'),JSON.stringify({name:'ArcGIS Pro Agent',version,nativeVersion,wireVersion:'0.4.2',protocol:'arcgis-pro-agent/v1',platform:'win-x64',supportedPro:'3.7.x',files},null,2));
 await fs.writeFile(path.join(ROOT,'evidence/distribution/build.json'),JSON.stringify({at:new Date().toISOString(),output,version,files:files.length,bytes:files.reduce((s,f)=>s+f.bytes,0),allowlist:[...selected].sort(),excluded:['config.local.json','state/','workspace/','work/','evidence/','personal datasets/projects','host user configuration and logs'],coreSourceModified:true},null,2));
 console.log(JSON.stringify({output,version,files:files.length,logicalBytes:files.reduce((s,f)=>s+f.bytes,0)}));
