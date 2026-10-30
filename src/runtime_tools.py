@@ -37,8 +37,10 @@ def run_gp(arcpy,root,request):
             if value not in (None,'','#') and isinstance(value,str):
                 target=Path(value).resolve()
                 if not target.is_relative_to(Path(root).resolve()) or arcpy.Exists(str(target)):raise ValueError('Every explicit GP output must be new and staged')
+    execute=getattr(arcpy,tool,None)
+    if execute is None:execute=getattr(arcpy.gp,tool)
     with arcpy.EnvManager(workspace=str(workspace),scratchWorkspace=str(workspace),overwriteOutput=False,**environment):
-        result=getattr(arcpy,tool)(*request['parameters'])
+        result=execute(*request['parameters'])
     if not arcpy.Exists(str(output)) and not output.exists():raise ValueError('Tool returned without the declared output')
     return {'tool':tool,'outputs':[str(output)],'toolMessages':result.getMessages(),'environment':request.get('environment',{}),'verification_status':'unverified','persistence_status':'output_exists_requires_content_readback',
             'note':'Uses installed ArcPy and its license checks. Review parameters before execution; this same-user process is not a security sandbox.'}
