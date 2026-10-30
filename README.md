@@ -27,7 +27,7 @@
 
 需要 Windows x64、已授权的 ArcGIS Pro 3.7（包含 ArcPy）和支持本地 stdio MCP 的 Agent。当前版本已使用 Codex 验证。
 
-1. 从 [v0.7.0](https://github.com/Nolanlaw/arcgis-pro-agent/releases/tag/v0.7.0) 下载 `ArcGIS-Pro-Agent-0.7.0-win-x64.zip`，完整解压到可写目录。当前仓库为私有仓库，需要先接受访问邀请并登录 GitHub。
+1. 从 [v0.7.1](https://github.com/Nolanlaw/arcgis-pro-agent/releases/tag/v0.7.1) 下载 `ArcGIS-Pro-Agent-0.7.1-win-x64.zip`，完整解压到可写目录。当前仓库为私有仓库，需要先接受访问邀请并登录 GitHub。
 2. 保存并关闭 ArcGIS Pro，双击解压目录中的 **安装.cmd**。
 3. 重新打开 Pro 和 Agent，双击 **诊断.cmd**。看到 `CONNECTED` 表示已发现兼容的 Pro 插件。
 4. 在 Agent 中先试着查看当前工程。
