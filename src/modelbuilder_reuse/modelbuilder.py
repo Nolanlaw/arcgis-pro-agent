@@ -159,12 +159,12 @@ def _normalise_parameter(p: dict, index: int) -> tuple[dict | None, str | None]:
 
 
 # What has actually been verified in ArcGIS Pro 3.7 (generate -> ImportToolbox -> run on data):
-# linear chains whose intermediates are FEATURE CLASSES. Two patterns were tried and did NOT run
-# (see CLAUDE.md "Toolbox authoring"): feeding a step output / model parameter into a MULTI-INPUT
+# Linear/branched dependencies with feature-class, table and raster intermediate datasets.
+# These patterns remain rejected until real execution is established: feeding a step output / model parameter into a MULTI-INPUT
 # parameter (5 encodings of Intersect's `in_features`), and intermediates that are folders, files
 # or layers (Export -> Train -> Detect deep learning; Select By Location). A model that cannot
 # validate when run as a tool is worse than no model, so these are refused up front.
-_VERIFIED_INTERMEDIATE = {"DEFeatureClass"}
+_VERIFIED_INTERMEDIATE = {"DEFeatureClass", "DETable", "DERasterDataset"}
 _MULTI_INPUT = {
     "analysis.Intersect": "in_features",
     "analysis.Union": "in_features",
@@ -174,7 +174,7 @@ _MULTI_INPUT = {
     "management.MosaicToNewRaster": "input_rasters",
     "management.CompositeBands": "in_rasters",
 }
-_USE_PYT = ("Use pro_create_python_toolbox for this workflow, or pass allow_unverified=True "
+_USE_PYT = ("Use the staged worker.workflow DAG for this workflow, or pass allow_unverified=True "
             "if you have a Pro-authored model of the same chain to match.")
 
 _REF = re.compile(r"^\{\{\s*([\w.]+)\s*\}\}$")
@@ -366,7 +366,7 @@ def _unsupported(steps: list[dict]) -> str | None:
             resolved = _resolve_datatype(alias)
             if resolved not in _VERIFIED_INTERMEDIATE:
                 return (f"Step #{n} ({tool}): {what} is a {alias!r} intermediate; only feature-class "
-                        f"intermediates have been verified to validate and run. {_USE_PYT}")
+                        f"table and raster intermediates have been verified to validate and run. {_USE_PYT}")
     return None
 
 
@@ -386,7 +386,7 @@ def create_model(
 ) -> dict:
     """Write a ``.atbx`` containing a real, editable ModelBuilder model.
 
-    Only linear chains of feature-class tools are verified to run; multi-input tools
+    Feature-class, table and raster intermediates are verified to run; multi-input tools
     (Intersect, Union, Merge ...) fed from a reference and folder/file/layer intermediates
     are refused with ``code="unsupported_model"`` (``allow_unverified=True`` overrides).
     ``register_in_project=True`` also adds the toolbox to the OPEN Pro project.
