@@ -22,9 +22,11 @@ def staged_input(root, value):
 def checked_environment(root, values=None):
     values = dict(values or {})
     allowed = {'cellSize', 'snapRaster', 'mask', 'parallelProcessingFactor',
-               'outputCoordinateSystem', 'resamplingMethod', 'compression'}
+               'outputCoordinateSystem', 'resamplingMethod', 'compression', 'processorType'}
     if set(values) - allowed:
         raise ValueError('Unsupported environment; workspace and overwriteOutput are managed by the job')
+    if 'processorType' in values and values['processorType'] not in ('CPU', 'GPU'):
+        raise ValueError('processorType must be CPU or GPU')
     for key in ('snapRaster', 'mask'):
         if key in values:
             values[key] = staged_input(root, values[key])

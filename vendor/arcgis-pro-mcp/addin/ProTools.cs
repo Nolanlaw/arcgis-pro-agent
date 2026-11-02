@@ -24,16 +24,16 @@ internal static partial class ProTools
                 throw new InvalidOperationException($"INCOMPATIBLE_HANDSHAKE: {pair.Item1} requires {required}; actual {pair.Item2}");
     }
     internal static readonly string[] Actions = [
-        "ping", "get_map", "get_fields", "get_selection", "set_visibility", "rename_layer",
+        "ping", "open_project", "get_map", "get_fields", "get_selection", "set_visibility", "rename_layer",
         "query_features", "get_layer_source", "select_features", "clear_selection", "zoom_to",
         "get_renderer", "set_simple_renderer", "set_graduated_renderer", "restore_renderer", "set_transparency",
-        "add_layer", "remove_layer", "create_group", "move_layer", "list_maps", "activate_map",
+        "add_layer", "remove_layer", "create_group", "move_layer", "list_maps", "activate_map", "select_layers",
         "get_raster_info", "get_camera", "set_camera", "set_layer_elevation", "set_vertical_exaggeration",
         "list_layouts", "export_map", "export_layout", "list_geoprocessing_tools", "run_geoprocessing",
         "update_attributes", "create_feature", "get_project_state", "save_edits", "save_project",
         "inspect_context", "run_gp_generic", "set_editing_enabled", "invoke_command", "get_cim", "set_cim", "save_project_as", "open_gp_tool", "get_ui_result",
         "get_operation_events", "get_gp_history", "evaluate_arcade", "edit_feature_batch", "add_table", "list_tables",
-        "edit_geometry", "query_geometry", "get_snapping", "set_snapping", .. LayoutAuthoringTools.Actions
+        "edit_geometry", "query_geometry", "get_snapping", "set_snapping", "get_sketch", "set_sketch", "begin_sketch", .. LayoutAuthoringTools.Actions, .. ProjectObjectTools.Actions, .. KnowledgeTools.Actions, .. ExplorationTools.Actions, .. AnimationTools.Actions, .. VoxelTools.Actions, .. ParcelTools.Actions
     ];
 
     internal static async Task<object> ExecuteAsync(JsonElement r)
@@ -41,16 +41,58 @@ internal static partial class ProTools
         var action = S(r, "action");
         if (!Actions.Contains(action)) throw new ArgumentException("Unknown action");
         GuardHandshake(r);
-        if (action == "ping") return new { connected = true, software = "ArcGISPro", protocol = "arcgis-pro-agent/v1", instanceHandle = InstanceHandle, processId = Environment.ProcessId, version = AgentVersion, connectorBuild = "0.7.0", features = new[] { "gp_events", "typed_gp_args", "gp_history", "arcade", "atomic_feature_batch", "map_cim", "native_geometry", "layout_authoring", "ui_gp_history_binding" }, sdkVersion = typeof(Map).Assembly.GetName().Version?.ToString(), actions = Actions, activeOperationKeys = Cancellations.Keys.ToArray() };
+        if (action == "ping") return new { connected = true, software = "ArcGISPro", protocol = "arcgis-pro-agent/v1", instanceHandle = InstanceHandle, processId = Environment.ProcessId, version = AgentVersion, connectorBuild = "0.9.0", features = new[] { "gp_events", "typed_gp_args", "gp_history", "arcade", "atomic_feature_batch", "map_cim", "native_geometry", "layout_authoring", "ui_gp_history_binding", "native_sketch", "project_objects", "presentation_page_comparison", "task_file_preflight", "native_operation_status" }, sdkVersion = typeof(Map).Assembly.GetName().Version?.ToString(), actions = Actions, activeOperationKeys = Cancellations.Keys.ToArray() };
         if (action == "get_operation_events") return GetOperationEvents(r);
         if (action == "get_ui_result") return await UiToolResult(r);
+        if (action == "inspect_context" && Optional(r,"contextPurpose")=="open_project")
+            return await UI(()=>Task.FromResult(StartupContext()));
+        if (action == "open_project") return await OpenProjectAsync(r);
         if (Project.Current == null) throw new InvalidOperationException("PROJECT_NOT_READY: wait for the project to finish loading");
+        if (VoxelTools.Actions.Contains(action)) return await VoxelTools.DispatchAsync(action,r);
+        if (ParcelTools.Actions.Contains(action)) {
+            if(action=="parcel_read")return await ParcelTools.DispatchAsync(action,r);
+            var key=S(r,"operationKey");UiResults[key]=new {state="running",executionStatus="running",action};
+            try {var result=await ParcelTools.DispatchAsync(action,r);UiResults[key]=new {state="completed",executionStatus="succeeded",action,result};return result;}
+            catch(Exception ex){UiResults[key]=new {state="failed",executionStatus="failed",action,error=ex.Message};throw;}
+        }
+        if (AnimationTools.Actions.Contains(action)) {
+            if(action=="animation_read")return await AnimationTools.DispatchAsync(action,r);
+            var key=S(r,"operationKey");UiResults[key]=new {state="running",executionStatus="running",action};
+            try {var result=await AnimationTools.DispatchAsync(action,r);UiResults[key]=new {state="completed",executionStatus="succeeded",action,result};return result;}
+            catch(Exception ex){UiResults[key]=new {state="failed",executionStatus="failed",action,error=ex.Message};throw;}
+        }
+        if (ExplorationTools.Actions.Contains(action)) {
+            if(action is "exploration_list" or "surface_line_of_sight")return await ExplorationTools.DispatchAsync(action,r);
+            var key=S(r,"operationKey");UiResults[key]=new {state="running",executionStatus="running",action};
+            try {var result=await ExplorationTools.DispatchAsync(action,r);UiResults[key]=new {state="completed",executionStatus="succeeded",action,result};return result;}
+            catch(Exception ex){UiResults[key]=new {state="failed",executionStatus="failed",action,error=ex.Message};throw;}
+        }
+        if (KnowledgeTools.Actions.Contains(action)) {
+            if(action is "knowledge_read" or "knowledge_query")return await KnowledgeTools.DispatchAsync(action,r);
+            var key=S(r,"operationKey");UiResults[key]=new {state="running",executionStatus="running",action};
+            try {var result=await KnowledgeTools.DispatchAsync(action,r);UiResults[key]=new {state="completed",executionStatus="succeeded",action,result};return result;}
+            catch(Exception ex){UiResults[key]=new {state="failed",executionStatus="failed",action,error=ex.Message};throw;}
+        }
+        if (ProjectObjectTools.Actions.Contains(action)) {
+            if(action is not ("task_import" or "task_export" or "presentation_export")) return await ProjectObjectTools.DispatchAsync(action,r);
+            var key=S(r,"operationKey");
+            UiResults[key]=new {state="running",executionStatus="running",action};
+            try {
+                var result=await ProjectObjectTools.DispatchAsync(action,r);
+                UiResults[key]=new {state="completed",executionStatus="succeeded",action,result};
+                return result;
+            } catch(Exception ex) {
+                UiResults[key]=new {state="failed",executionStatus="failed",action,error=ex.Message};throw;
+            }
+        }
         if (LayoutAuthoringTools.Actions.Contains(action)) return await LayoutAuthoringTools.DispatchAsync(action,r);
         if (action == "get_gp_history") return await QueuedTask.Run(() => GetGpHistory(r));
         if (action == "evaluate_arcade") return await QueuedTask.Run(() => EvaluateArcade(r));
         if (action == "edit_feature_batch") return await QueuedTask.Run(() => EditFeatureBatch(r));
         if (action == "edit_geometry") return await QueuedTask.Run(() => EditGeometry(r));
         if (action == "query_geometry") return await QueuedTask.Run(()=>QueryGeometry(r));
+        if (action is "get_sketch" or "set_sketch") return await SketchAsync(r,action=="set_sketch");
+        if (action == "begin_sketch") return await BeginSketchAsync(r);
         if (action is "get_snapping" or "set_snapping") {
             await QueuedTask.Run(()=>{if(action=="set_snapping")Guard(r);else GuardProject(r);});
             return await UI(()=>{GuardProject(r);return Task.FromResult(action=="set_snapping"?SetSnapping(r):SnappingState());});
@@ -92,6 +134,28 @@ internal static partial class ProTools
                 GuardProject(r);
                 if (!await Project.Current.SetIsEditingEnabledAsync(B(r, "enabled"))) throw new InvalidOperationException("Changing editing mode failed; pending user edits are preserved");
                 return new { editingEnabled = Project.Current.IsEditingEnabled };
+            });
+        }
+        if (action == "select_layers") {
+            var targets=await QueuedTask.Run(()=>{
+                Guard(r);Confirm(r);
+                var view=View();
+                var ids=r.GetProperty("targetLayerUris").EnumerateArray().Select(v=>v.GetString()??"").ToArray();
+                if(ids.Length<1||ids.Length>64||ids.Distinct(StringComparer.Ordinal).Count()!=ids.Length)
+                    throw new ArgumentException("Supply 1..64 unique layer URIs");
+                var layers=ids.Select(id=>view.Map.GetLayersAsFlattenedList().SingleOrDefault(l=>l.URI==id)
+                    ??throw new ArgumentException("Layer URI not found in the active map")).ToArray();
+                return (view,ids,layers);
+            });
+            return await UI(()=>{
+                GuardProject(r);
+                if(MapView.Active!=targets.view)throw new InvalidOperationException("STALE_CONTEXT: active view changed");
+                var before=targets.view.GetSelectedLayers().Select(l=>l.URI).ToArray();
+                targets.view.SelectLayers(targets.layers);
+                var selected=targets.view.GetSelectedLayers().Select(l=>l.URI).ToArray();
+                if(!selected.ToHashSet(StringComparer.Ordinal).SetEquals(targets.ids))
+                    throw new InvalidOperationException("SELECTION_NOT_APPLIED: inspect actual Contents selection before invoking a command");
+                return Task.FromResult<object>(new {before,selected,featureSelectionChanged=false,saved=false});
             });
         }
         if (action == "invoke_command") {
@@ -158,7 +222,7 @@ internal static partial class ProTools
         return await QueuedTask.Run(() => Dispatch(r, action));
     }
 
-    private static async Task<object> UI(Func<Task<object>> action) => await Application.Current.Dispatcher.InvokeAsync(action).Task.Unwrap();
+    internal static async Task<object> UI(Func<Task<object>> action) => await Application.Current.Dispatcher.InvokeAsync(action).Task.Unwrap();
     internal static MapView View() => MapView.Active ?? throw new InvalidOperationException("Open and activate a map or scene first.");
     internal static Layer Layer(JsonElement r) => View().Map.GetLayersAsFlattenedList().SingleOrDefault(l => l.URI == S(r, "layerUri"))
         ?? throw new ArgumentException("Layer URI not found in active map; call get_map again.");

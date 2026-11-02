@@ -66,6 +66,18 @@ export async function verifyIntegrity(root) {
   const required=['runtime/node.exe','addin/LocalProConnector.esriAddinX','app/bootstrap.mjs','app/manager.mjs','src/mcp.mjs','src/daemon.mjs','src/arcpy_worker.py'];
   const [major,minor]=String(manifest.version).split('.').map(Number);
   if(major>0||minor>=7)required.push('src/gp_workflow.py','src/uia_client.mjs','runtime/uia/ArcGISAgentUIA.dll','runtime/uia/ArcGISAgentUIA.runtimeconfig.json','runtime/uia/ArcGISAgentUIA.deps.json');
+  if(major>0||minor>=8)required.push('src/gp_values.py','src/section_path.py');
+  if(major>0||minor>=9){
+    required.push('src/native_models.py','docs/coverage-current.json');
+    const deps=await readJson(path.join(root,'runtime/uia/ArcGISAgentUIA.deps.json'));
+    const target=deps.targets?.[deps.runtimeTarget?.name];
+    if(!target)throw Error('PACKAGE_UIA_DEPENDENCIES_INVALID');
+    for(const library of Object.values(target))for(const asset of Object.keys(library.runtime??{})){
+      const filename=path.basename(asset);
+      if(!/^[A-Za-z0-9_.-]+\.dll$/.test(filename))throw Error('PACKAGE_UIA_DEPENDENCIES_INVALID');
+      required.push('runtime/uia/'+filename);
+    }
+  }
   if(!Array.isArray(manifest.files)||required.some(p=>!manifest.files.some(f=>f.path===p)))throw Error('PACKAGE_MANIFEST_INCOMPLETE');
   for(const file of manifest.files){
     const full=path.resolve(root,file.path);

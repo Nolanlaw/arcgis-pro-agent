@@ -14,7 +14,8 @@ from runtime_tools import run_gp
 class ToolWorkflowBehavior(unittest.TestCase):
     def gp_fixture(self, execute):
         return SimpleNamespace(ListTools=lambda: ['Times_sa'], Exists=lambda value: Path(value).exists(),
-            GetParameterInfo=lambda tool: [SimpleNamespace(direction=value) for value in ['Input', 'Input', 'Output']],
+            GetParameterInfo=lambda tool: [SimpleNamespace(name=name, direction=direction, datatype=datatype, parameterType='Required')
+                for name,direction,datatype in [('in_raster_or_constant1','Input','GPRasterLayer'),('in_raster_or_constant2','Input','GPDouble'),('out_raster','Output','DERasterDataset')]],
             EnvManager=lambda **values: nullcontext(), gp=SimpleNamespace(Times_sa=execute))
 
     def test_installed_gp_tool_without_top_level_arcpy_alias_runs_once(self):

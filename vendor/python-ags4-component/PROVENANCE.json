@@ -1,0 +1,114 @@
+{
+  "project": "Official AGS Data Format Working Group python-ags4",
+  "version": "1.2.0",
+  "source": "https://pypi.org/project/python-ags4/1.2.0/",
+  "wheelSha256": "7c86b14facea47b6b8edeea139ae72085a2b6201d03084472ef5f6e43738bd56",
+  "license": "GNU LGPLv3; original license files retained unmodified",
+  "files": [
+    {
+      "path": "python_ags4/AGS4.py",
+      "sha256": "a2e709cf03c3da3c294506e06f1f5f5a3989074805a2ff39765dbfa5ac8321eb",
+      "bytes": 49385
+    },
+    {
+      "path": "python_ags4/Standard_dictionary_v4_0_3.ags",
+      "sha256": "9d25b111d596c7aec72c2630410df9c174d99fe8917a39345fbad5bf1a4f797a",
+      "bytes": 276189
+    },
+    {
+      "path": "python_ags4/Standard_dictionary_v4_0_4.ags",
+      "sha256": "82c5a984a9aa9631024d1da3211daf45f882656a21dfe3f995bbd965537d6df1",
+      "bytes": 276942
+    },
+    {
+      "path": "python_ags4/Standard_dictionary_v4_1.ags",
+      "sha256": "09ec2d81577c8bf2383c57213c3798117684f7e568ebaad9c97f56832aea3e84",
+      "bytes": 517982
+    },
+    {
+      "path": "python_ags4/Standard_dictionary_v4_1_1.ags",
+      "sha256": "c426f69ca66d23bb9a5bf461ce6458e60c5eaf92d0d05b90f183d9608e87702e",
+      "bytes": 522329
+    },
+    {
+      "path": "python_ags4/Standard_dictionary_v4_2.ags",
+      "sha256": "d414ea5c54e6c1e86ed10919d8d7d861a55e49e04f689ccb9be89d3d4439b685",
+      "bytes": 602748
+    },
+    {
+      "path": "python_ags4/Standard_dictionary_v4_2_Asitha.ags",
+      "sha256": "16a5b7a80931d8bf9c21d8374a8cc75a682b422907bd98c556d5dd9f7a2bda7a",
+      "bytes": 603386
+    },
+    {
+      "path": "python_ags4/Standard_dictionary_v4_2_Asitha_.ags",
+      "sha256": "22dfe970ef0ef60f56075a0341f06dec9e1647f7b11be5e71f8a240b250e8bde",
+      "bytes": 602464
+    },
+    {
+      "path": "python_ags4/Standard_dictionary_v4_2_Tony.ags",
+      "sha256": "98746b34bed0473dbfd515b88869232c1ce35ff0dba2347eb94636710645fd5d",
+      "bytes": 605934
+    },
+    {
+      "path": "python_ags4/__init__.py",
+      "sha256": "65cc332cec5c8cb27cc26dbf0589fd613ec8d1e0c2a8538b706bd00059e0b687",
+      "bytes": 138
+    },
+    {
+      "path": "python_ags4/ags4_cli.py",
+      "sha256": "302f2f15d594c83cded869a1113e152cf0f6c8e2a334cc4a14671a5951baba00",
+      "bytes": 16999
+    },
+    {
+      "path": "python_ags4/check.py",
+      "sha256": "d68a01f2221ab1c9809121ad4f6143813962a023b088a1415558bce919181133",
+      "bytes": 70958
+    },
+    {
+      "path": "python_ags4/data/__init__.py",
+      "sha256": "48bfd718dc222b1857767700a5acac2a7e4b6c9716f589440cd7efcca86c0d54",
+      "bytes": 426
+    },
+    {
+      "path": "python_ags4/data/test_data.ags",
+      "sha256": "ade6e26a9b48320647835a7aa957207c67708a433720a8b1b89d8c9f86b3e937",
+      "bytes": 3253
+    },
+    {
+      "path": "python_ags4/utils.py",
+      "sha256": "fe7cf8848955193f6437f2e742d773c796aaca41b5b74e4094fa5c71c0ef660a",
+      "bytes": 12672
+    },
+    {
+      "path": "python_ags4-1.2.0.dist-info/METADATA",
+      "sha256": "41df147309f1bd6e47efae84eeb4fa788b029852e7d884cf4b307ccb4766a7bf",
+      "bytes": 8360
+    },
+    {
+      "path": "python_ags4-1.2.0.dist-info/WHEEL",
+      "sha256": "ce9d029fb26c1685f6013b4e86d685608884dab985003e0e70c86d5248bc5b75",
+      "bytes": 88
+    },
+    {
+      "path": "python_ags4-1.2.0.dist-info/entry_points.txt",
+      "sha256": "8489b6281d1be64fa9cff3e99685f0f6a2223fecfb5745577bc68213b5315c43",
+      "bytes": 54
+    },
+    {
+      "path": "python_ags4-1.2.0.dist-info/licenses/COPYING.LESSER",
+      "sha256": "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118",
+      "bytes": 7652
+    },
+    {
+      "path": "python_ags4-1.2.0.dist-info/licenses/LICENSE",
+      "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+      "bytes": 35149
+    },
+    {
+      "path": "python_ags4-1.2.0.dist-info/RECORD",
+      "sha256": "e41bd2512648ac28ec199a4dcbab11d491005c04b1e2e3dfa5d5269676bb7a0e",
+      "bytes": 1909
+    }
+  ]
+}

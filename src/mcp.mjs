@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import * as z from 'zod/v4';
 import { rpc } from './client.mjs';
+import { toolResult } from './mcp_result.mjs';
 import packageInfo from '../package.json' with {type:'json'};
 
 const text = z.string().min(1).max(4096), args = z.record(z.string(), z.unknown());
@@ -23,8 +24,7 @@ const tools = [
 for (const [name, description, shape, readOnlyHint] of tools) server.registerTool(name, {
   title: name, description, inputSchema: z.strictObject(shape), annotations: { readOnlyHint, destructiveHint: !readOnlyHint, idempotentHint: readOnlyHint || name === 'start_job', openWorldHint: true },
 }, async input => {
-  try { const value = (await rpc(name, input)) ?? { found: false }; const summary = name === 'get_job' || name === 'inspect_artifacts' ? `job=${value.id}; state=${value.state}; execution=${value.result?.execution_status ?? 'pending'}; verification=${value.result?.verification_status ?? 'unverified'}; persistence=${value.result?.persistence_status ?? 'unverified'}` : `${name}: ${JSON.stringify(value).slice(0, 1200)}`;
-    return { content: [{ type: 'text', text: summary + '\n' + JSON.stringify(value) }], structuredContent: value };
+  try { const value = (await rpc(name,input)) ?? {found:false}; return toolResult(name,value);
   } catch (e) { return { isError: true, content: [{ type: 'text', text: e.message }] }; }
 });
 const transport = serveStdio(() => server, { onerror: e => console.error(e.message) });

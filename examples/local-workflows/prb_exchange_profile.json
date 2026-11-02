@@ -1,0 +1,26 @@
+{
+  "profile": "DZ/T 0390-2021 with explicitly selected DD2006-06 core exchange fields",
+  "processStandard": "DZ/T 0390-2021",
+  "exchangeSchemaVersion": "DD2006-06",
+  "scope": "P/R/B process checks, map-unit dictionary, two core exchange classes and native polygon topology. Not an assertion of complete national submission compliance or a native DGSS project parser.",
+  "sources": [
+    {"url": "https://www.cgs.gov.cn/ywdt/dwdt/202201/t20220104_834480.html", "clauses": "Official publication; process standard effective 2022-03-01"},
+    {"url": "http://www.nrsis.org.cn/mnr_kfs/file/read/a133bab9256b18e0f2d9dfd73c88cbe0", "clauses": "5.7.1 identifiers; 6.1.3 R numbering/continuity; 6.1.4 B numbering/open processes; 9.2.1 subtypes"},
+    {"url": "https://std.cgs.gov.cn/webfile/upload/2023/12-18/%E6%95%B0%E5%AD%97%E5%9C%B0%E8%B4%A8%E5%9B%BE%E7%A9%BA%E9%97%B4%E6%95%B0%E6%8D%AE%E5%BA%93%E6%A0%87%E5%87%86.pdf", "clauses": "DD2006-06 6.2.7 identifiers; 6.2.8 escape notation; 7.2.1.1/2 core field tables"}
+  ],
+  "polygonFields": [
+    ["Feature_Id", "TEXT", 20, false], ["Source_Id", "TEXT", 30, true],
+    ["Feature_Type", "TEXT", 30, false], ["Geobody_Name", "TEXT", 50, false],
+    ["Geobody_Era", "TEXT", 20, false], ["Geobody_Age1", "DOUBLE", null, true],
+    ["Geobody_Age2", "DOUBLE", null, true], ["Subtype", "LONG", null, true]
+  ],
+  "lineFields": [
+    ["Feature_Id", "TEXT", 20, false], ["Source_Id", "TEXT", 30, true],
+    ["Feature_Type", "TEXT", 30, false], ["Boundary_Name", "TEXT", 50, false],
+    ["Left_Boundary_Code", "TEXT", 30, false], ["Right_Boundary_Code", "TEXT", 30, false],
+    ["Strike", "LONG", null, true], ["Dip_Direction", "LONG", null, true],
+    ["Dip_Angle", "LONG", null, true], ["Subtype", "LONG", null, true]
+  ],
+  "polygonSubtypes": {"0":"沉积（火山）地层单位", "1":"侵入岩填图单位", "3":"变质岩地（岩）层单位", "4":"特殊地质体", "5":"非正式填图单位", "6":"脉岩（面）", "7":"戈壁沙漠", "8":"冰川与终年积雪", "9":"面状水域与沼泽"},
+  "lineSubtypes": {"0":"地质界线", "1":"断层", "2":"岩性界线", "3":"岩相界线", "4":"水体界线", "5":"雪线"}
+}

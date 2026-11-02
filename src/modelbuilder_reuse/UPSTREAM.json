@@ -7,7 +7,9 @@
     "Local import adaptation only; no second MCP/bridge runtime",
     "ZIP create mode x instead of w; existing output never overwritten",
     "Datatype helpers extracted from upstream toolbox.py; project registration disabled",
-    "Admit DETable and DERasterDataset intermediates after real Pro 3.7 ImportToolbox execution and independent readback; preserve unverified multivalue reference gate; point to existing staged workflow fallback"
+    "Native intermediate variables use Parameter connections; Merge and CollectValues references match verified Pro 3.7 graphs.",
+    "Add scalar output types, precondition_id, finite IterateCount, native true/false conditions and bundled ModelTool references; inspect false and zero without losing their values.",
+    "Other multi-input encodings remain guarded; zero-iteration native template paths require physical-output checks."
   ],
   "files": [
     {

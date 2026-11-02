@@ -82,6 +82,16 @@ Agent 可通过 `describe_capability` 查询 `worker.geology_model` 的输入格
 
 ## 新增的通用工作流
 
+0.9.1 包含原生工程对象、行业与地学配方、数据库查询图层、PostGIS 空间 SQL 和 PRB 核心交换。当前 126 项代表性检查中有 106 项通过；企业服务、移动端、专业资源和其他机器的缺口逐项列在 `docs/coverage-current.json`。安装目录中的 `examples/local-workflows/README.md` 列出生产脚本、独立读取器、输入约定和资料来源。
+
+原生插件与窗口客户端沿用 0.9.0：窗口交互使用物理像素和 WGC 截图。数据库连接文件、密码、业务数据、专业模型和日志均不随包分发。PRB 自带合成控制样例，字段映射版本和校验范围在配方说明中列明。
+
+无人机示例从已测控制像素到原生 DSM，形变示例包含 MintPy 时序导入和已解缠相位的原生 LOS 换算。它们需要另备相应公开输入及可用扩展，不能只凭安装软件包就得到数据或许可。S-100/S-101 配方用于开发测试，标准检查和生产海图范围仍按当前清单执行。
+
+中文 EMD/DLPK 路径会按哈希暂存到当前用户的 ASCII 模型缓存，结束后清理；原模型保持不变。深度学习环境与大型模型不随本包分发。0.9.0 完整性检查还会核对模型适配模块及 helper 声明的全部运行 DLL，避免安装后才发现截图依赖缺失。
+
+连接服务异常退出后可以重新启动，旧的进程记录损坏也不会阻止连接。未收齐结果的在途作业会标为 `outcome_unknown`；先查询原作业和实际输出，再决定是否重跑。
+
 0.6.0 增加原生 GP 在途进度、真实历史项关联、类型参数、Arcade 和异值事务批改；后台还提供字段与属性规则副本、拓扑质检、分块栅格统计，以及可编辑 ModelBuilder 模型。调用顺序和输入范围见同目录的 `AGENT_GUIDE.md`。
 
 0.7.1 补齐工作流掩膜和对齐栅格的输入校验：排队期间数据发生变化时，执行前拒绝并要求重新准备。同时修复部分已安装GP工具缺少ArcPy顶层函数别名时的调用；执行异常后不会换入口重放。原生插件和 UIA 客户端沿用 0.7.0。
@@ -94,7 +104,7 @@ Agent 可通过 `describe_capability` 查询 `worker.geology_model` 的输入格
 
 ## 扩展与工具箱
 
-`worker.catalog` 列出本机 ArcPy 工具，`worker.describe` 读取所选工具的真实参数，`worker.gp` 可在后台执行需要新输出的工具。处理当前地图中的选择集时，使用带图层标识的 `run_gp_generic`，避免把整个数据集当作选择集。
+`worker.catalog` 列出本机 ArcPy 工具，`worker.describe` 读取所选工具的真实参数，`worker.gp` 可在后台创建数据、查询标量或修改明确的工作副本。处理当前地图中的选择集时，使用带图层标识的 `run_gp_generic`，避免把整个数据集当作选择集。
 
 `worker.command_catalog` 可检索本机 Pro 和默认用户插件目录中的 DAML 命令。`invoke_command` 在指定 Pro 实例中检查命令能否执行后调用。打开一个向导或面板还不代表业务处理完成，需要继续核对实际结果。普通日常操作走 API；只有缺少程序接口的交互步骤才可能需要 Agent 的界面操作能力。
 
@@ -137,3 +147,13 @@ Agent 可通过 `describe_capability` 查询 `worker.geology_model` 的输入格
 卸载前保存工程并关闭 Pro，在 Pro 的 Add-In Manager 中删除本插件；确认 Agent 中的 MCP 条目属于本安装后，再通过该 Agent 移除连接。
 
 安装后生成的 `workspace/`、`state/` 和 `config.local.json` 属于本机资料。分享软件时请使用原始 ZIP。第三方许可和来源见 `THIRD_PARTY_NOTICES.md` 与 `licenses/`，已执行的验证范围见 `VALIDATION.md`。
+
+## 0.8 新增接口
+
+后台 GP 接受多值、ValueTable、FieldMappings、坐标系与几何参数，支持多个文件输出。查询标量时选 `query`，修改已有副本时选 `in_place`，并列出待修改的工作副本。参数排列以 `worker.describe` 返回的 `callIndex` 为准，派生输出不占调用参数位置。
+
+ModelBuilder 已补齐分支 Merge、CollectValues、有限循环、真假条件、预条件和子模型。模型创建后仍须执行并读取实际结果，零次循环返回的模板路径可能并不存在。原生草图提供点、多点、线、面四种类型。曲折钻孔剖面使用 `baseline` 折点序列，保留原始 XYZ/M 和累计里程。
+
+`examples/local-workflows/` 保存本轮单机业务配方。它们只接受新的任务目录，生成合成资料；核对说明后，可由 Agent 通过 `worker.script` 执行，再运行对应独立读回脚本。网络模板名以本机实际名称为准，中文安装中的默认模板可以叫“基础”。
+
+标准控件用 UI Automation 操作。自绘区域可通过 `ui_capture` 查看指定 Pro 窗口，再使用 `ui_window_action` 进行受检查的输入。该操作需要短暂使用前台；多数数据处理、建模和出图仍走 SDK/ArcPy。焦点、窗口位置、DPI 或工程发生变化后，应重新读取窗口。

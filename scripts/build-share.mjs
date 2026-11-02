@@ -39,6 +39,9 @@ async function copy(source,target){await put(target,await fs.readFile(path.join(
 async function tree(source,target){
   for(const entry of await fs.readdir(source,{withFileTypes:true})){
     if(entry.name==='__pycache__'||entry.name.endsWith('.pyc'))continue;
+    // pip-generated console launchers embed the build interpreter path.
+    // These components are imported as libraries; their launchers are unused.
+    if(entry.name==='bin'&&['python-ags4-component','lasio-component'].includes(path.basename(source)))continue;
     const origin=path.join(source,entry.name),dest=target+'/'+entry.name;
     if(entry.isSymbolicLink())throw Error('Source link refused: '+origin);
     if(entry.isDirectory())await tree(origin,dest);else await put(dest,await fs.readFile(origin));
@@ -54,7 +57,16 @@ for(const filename of ['manager.mjs','bootstrap.mjs','windows.ps1','probe-python
 }
 await put('addin/LocalProConnector.esriAddinX',await fs.readFile(native));
 await copy('src/uia_client.mjs','src/uia_client.mjs');
-for(const filename of ['ArcGISAgentUIA.dll','ArcGISAgentUIA.runtimeconfig.json','ArcGISAgentUIA.deps.json']){
+const uiaDependencies=JSON.parse(await fs.readFile(path.join(uia,'ArcGISAgentUIA.deps.json'),'utf8'));
+const uiaTarget=uiaDependencies.targets[uiaDependencies.runtimeTarget.name];
+if(!uiaTarget)throw Error('Missing UIA dependency target');
+const uiaFiles=new Set(['ArcGISAgentUIA.dll','ArcGISAgentUIA.runtimeconfig.json','ArcGISAgentUIA.deps.json']);
+for(const library of Object.values(uiaTarget))for(const asset of Object.keys(library.runtime??{})){
+  const filename=path.basename(asset);
+  if(!/^[A-Za-z0-9_.-]+\.dll$/.test(filename))throw Error('Unexpected UIA runtime asset: '+asset);
+  uiaFiles.add(filename);
+}
+for(const filename of [...uiaFiles].sort()){
   const source=path.join(uia,filename),stat=await fs.lstat(source);
   if(!stat.isFile()||stat.isSymbolicLink())throw Error('Expected a regular UIA build artifact: '+source);
   await put('runtime/uia/'+filename,await fs.readFile(source));
@@ -65,18 +77,28 @@ await copy('LICENSE','LICENSE');
 await copy('VALIDATION.md','VALIDATION.md');
 await copy('AGENT_GUIDE.md','AGENT_GUIDE.md');
 await copy('CAPABILITIES.md','CAPABILITIES.md');
+await copy('docs/COVERAGE.md','docs/COVERAGE.md');
+await copy('docs/coverage-current.json','docs/coverage-current.json');
+await copy('docs/coverage-0.8.0.json','docs/coverage-0.8.0.json');
 await copy('vendor/arcgis-pro-mcp/LICENSE','licenses/arcgis-pro-mcp-LICENSE.txt');
-for(const file of ['arcpy_worker.py','spatial.py','drillholes.py','cartography.py','sections.py','contacts.py','geology.py','structural_model.py','model_products.py','runtime_tools.py','model_section.py','tool_workflows.py','tool_models.py','gp_workflow.py']){
+for(const file of ['arcpy_worker.py','spatial.py','drillholes.py','cartography.py','sections.py','section_path.py','contacts.py','geology.py','real_mine.py','real_mine_native.py','structural_model.py','model_products.py','runtime_tools.py','native_models.py','gp_values.py','model_section.py','tool_workflows.py','tool_models.py','gp_workflow.py']){
   if(file==='arcpy_worker.py'){
     const source=await fs.readFile(path.join(ROOT,'src',file),'utf8');
-    const guard='    import arcpy\n';
+    const guard='        import arcpy\n';
     if(!source.includes(guard))throw Error('Worker import boundary changed; review version guard');
-    await put('src/'+file,Buffer.from(source.replace(guard,guard+"    if arcpy.GetInstallInfo()['Version'].split('.')[:2] != ['3', '7']:\n        raise ValueError('UNSUPPORTED_PRO_VERSION: this distribution supports Pro 3.7')\n")));
+    await put('src/'+file,Buffer.from(source.replace(guard,guard+"        if arcpy.GetInstallInfo()['Version'].split('.')[:2] != ['3', '7']:\n            raise ValueError('UNSUPPORTED_PRO_VERSION: this distribution supports Pro 3.7')\n")));
   }else await copy('src/'+file,'src/'+file);
 }
 await tree(path.join(ROOT,'src/drillhole_reuse'),'src/drillhole_reuse');
 await tree(path.join(ROOT,'src/modelbuilder_reuse'),'src/modelbuilder_reuse');
+for(const component of ['python-ags4-component','lasio-component'])await tree(path.join(ROOT,'vendor',component),'vendor/'+component);
+await tree(path.join(ROOT,'vendor/raster-deep-learning-component'),'vendor/raster-deep-learning-component');
+await copy('vendor/wgcsharp/LICENSE','licenses/uia/WgcSharp-LICENSE.txt');
+await copy('vendor/wgcsharp/NOTICE.md','licenses/uia/WgcSharp-NOTICE.md');
+await tree(path.join(ROOT,'vendor/wgcsharp/licenses'),'licenses/uia/dependencies');
 await tree(path.join(ROOT,'examples/skilled-user'),'examples/skilled-user');
+await tree(path.join(ROOT,'examples/extensions'),'examples/extensions');
+await tree(path.join(ROOT,'examples/local-workflows'),'examples/local-workflows');
 const depsInfo=Object.fromEntries(['openpyxl','et_xmlfile'].map(name=>[name,{version:assetDependencies.python[name]}]));
 for(const name of Object.keys(depsInfo)){
  await tree(path.join(assets,'python_libs',name),'python_libs/'+name);

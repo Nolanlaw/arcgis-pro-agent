@@ -30,6 +30,7 @@ export class UIAClient {
   async ready() {
     const result=await probeUIA(this.root,{command:this.command,helper:this.helper});
     this.command=result.host;
+    return result;
   }
   async start() {
     if(this.child)return;
@@ -62,7 +63,7 @@ export class UIAClient {
     await this.start();
     const id=crypto.randomUUID(),child=this.child;
     return new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>{this.pending.delete(id);reject(Error(action==='ui_action'?'UIA_OUTCOME_UNKNOWN: read get_ui_result and actual state; never replay automatically':'UIA_READ_TIMEOUT: the SDK channel remains separate; inspect helper and Pro state'));},this.timeoutMs);
+      const timer=setTimeout(()=>{this.pending.delete(id);reject(Error(['ui_action','ui_window_action'].includes(action)?'UIA_OUTCOME_UNKNOWN: read get_ui_result and actual state; never replay automatically':'UIA_READ_TIMEOUT: the SDK channel remains separate; inspect helper and Pro state'));},this.timeoutMs);
       this.pending.set(id,{resolve,reject,timer,child});
       child.stdin.write(JSON.stringify({id,action,arguments:args})+'\n',error=>{if(error){clearTimeout(timer);this.pending.delete(id);reject(error);}});
     });

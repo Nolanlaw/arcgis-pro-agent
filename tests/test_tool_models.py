@@ -10,6 +10,79 @@ from tool_models import create_staged_model, inspect_staged_model
 
 
 class ModelToolBehavior(unittest.TestCase):
+    def test_finite_iterator_precondition_and_literal_output_stay_connected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            spec = self.spec()
+            spec['steps'] = [
+                {'tool':'mb.IterateCount','label':'Counter','params':{'from':1,'to':3,'increment':1},'output_param':'value','output_datatype':'GPVariant'},
+                {'tool':'management.CopyFeatures','params':{'in_features':'{{features}}'},'preconditions':['{{step1}}'],
+                 'output_param':'out_feature_class','output':str(root/'piece_%Counter output%.shp')},
+                {'tool':'mb.CollectValues','params':{'in_value':['{{step2}}']},'output_param':'out_value','output':'{{result}}'}]
+            spec['parameters'][1].update(parameter_type='derived',multi_value=True)
+            source = root/'spec.json'
+            source.write_text(json.dumps(spec),encoding='utf-8')
+            output = root/'finite.atbx'
+            create_staged_model(root,{'specPath':str(source),'outputPath':str(output)})
+            import zipfile
+            with zipfile.ZipFile(output) as z:
+                graph=json.loads(z.read('BufferTwice.tool/tool.model'))
+            first,second,third=graph['processes']
+            self.assertEqual(graph['iteration_type'],'Conditional')
+            self.assertEqual(second['precondition_id'],first['params']['value']['element_id'])
+            self.assertEqual(third['params']['in_value']['element_id'],[second['params']['out_feature_class']['element_id']])
+            variable=next(v for v in graph['variables'] if v['id']==second['params']['out_feature_class']['element_id'])
+            self.assertEqual(variable['value'],str(root/'piece_%Counter output%.shp'))
+
+    def test_bundle_resolves_a_child_model_and_rejects_cycles_without_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            child=self.spec()
+            child['modelName']='Child'
+            parent=self.spec()
+            parent['submodels']=[child]
+            parent['steps']=[{'model':'Child','params':{'features':'{{features}}'},'output_param':'result','output':'{{result}}'}]
+            source=root/'bundle.json'
+            source.write_text(json.dumps(parent),encoding='utf-8')
+            output=root/'bundle.atbx'
+            create_staged_model(root,{'specPath':str(source),'outputPath':str(output)})
+            inspected=inspect_staged_model(root,{'toolboxPath':str(output)})
+            self.assertEqual({t['name'] for t in inspected['tools']},{'Child','BufferTwice'})
+            import zipfile
+            with zipfile.ZipFile(output) as z:
+                main=json.loads(z.read('BufferTwice.tool/tool.model'))
+                self.assertEqual(main['processes'][0]['path'],'Child')
+                self.assertEqual(main['processes'][0]['tool_type'],'ModelTool')
+            child['steps']=[{'model':'BufferTwice','params':{}}]
+            source.write_text(json.dumps(parent),encoding='utf-8')
+            invalid=root/'cycle.atbx'
+            with self.assertRaisesRegex(ValueError,'cycle'):
+                create_staged_model(root,{'specPath':str(source),'outputPath':str(invalid)})
+            self.assertFalse(invalid.exists())
+
+    def test_branched_merge_retains_both_native_parameter_connections(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            spec = self.spec()
+            spec['steps'] = [
+                {'tool': 'management.CopyFeatures', 'params': {'in_features': '{{features}}'}, 'output_param': 'out_feature_class'},
+                {'tool': 'management.CopyFeatures', 'params': {'in_features': '{{features}}'}, 'output_param': 'out_feature_class'},
+                {'tool': 'management.Merge', 'params': {'inputs': ['{{step1}}', '{{step2}}']},
+                 'output_param': 'output', 'output': '{{result}}'}]
+            source = root / 'spec.json'
+            source.write_text(json.dumps(spec), encoding='utf-8')
+            target = root / 'merge.atbx'
+            create_staged_model(root, {'specPath': str(source), 'outputPath': str(target)})
+            inspected = inspect_staged_model(root, {'toolboxPath': str(target)})['tools'][0]
+            branches = [p['wired']['out_feature_class'] for p in inspected['processes'][:2]]
+            self.assertEqual(inspected['processes'][2]['wired']['inputs'], branches)
+            import zipfile
+            with zipfile.ZipFile(target) as archive:
+                graph = json.loads(archive.read('BufferTwice.tool/tool.model'))
+            for variable in graph['variables']:
+                if variable['id'] in branches:
+                    self.assertEqual(variable['connection_type'], 'Parameter')
+
     def test_table_and_raster_intermediates_are_admitted_after_real_type_probes(self):
         for datatype, tool, inp, out, expected in [
             ('table', 'management.CopyRows', 'in_rows', 'out_table', 'DETable'),

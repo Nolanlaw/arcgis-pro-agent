@@ -1,0 +1,79 @@
+{
+  "libraries": {
+    "ArcGISAgentUIA/1.0.0": {
+      "type": "project",
+      "serviceable": false,
+      "sha512": ""
+    },
+    "Microsoft.Extensions.DependencyInjection.Abstractions/9.0.0": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-+6f2qv2a3dLwd5w6JanPIPs47CxRbnk+ZocMJUhv9NxP88VlOcJYZs9jY+MYSjxvady08bUZn6qgiNh7DadGgg==",
+      "path": "microsoft.extensions.dependencyinjection.abstractions/9.0.0",
+      "hashPath": "microsoft.extensions.dependencyinjection.abstractions.9.0.0.nupkg.sha512"
+    },
+    "Microsoft.Extensions.Logging.Abstractions/9.0.0": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-g0UfujELzlLbHoVG8kPKVBaW470Ewi+jnptGS9KUi6jcb+k2StujtK3m26DFSGGwQ/+bVgZfsWqNzlP6YOejvw==",
+      "path": "microsoft.extensions.logging.abstractions/9.0.0",
+      "hashPath": "microsoft.extensions.logging.abstractions.9.0.0.nupkg.sha512"
+    },
+    "SharpGen.Runtime/2.4.2-beta": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-niTtWAUov1F7wZGAlVeEvW+Tnqvg5yTmhI7rxmYu2Utoyu2TbC9tWWpUpMs0PQg5lu5svoYpCAztNjxCqMFP/w==",
+      "path": "sharpgen.runtime/2.4.2-beta",
+      "hashPath": "sharpgen.runtime.2.4.2-beta.nupkg.sha512"
+    },
+    "SharpGen.Runtime.COM/2.4.2-beta": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-9lxDFMiepqo3lJQzMSjECCIONeCc2f3Drokgj6HtrTLZcJSftNgcLbD6/iXYj2iphkwgrZb1oLsDOZxoFZkawQ==",
+      "path": "sharpgen.runtime.com/2.4.2-beta",
+      "hashPath": "sharpgen.runtime.com.2.4.2-beta.nupkg.sha512"
+    },
+    "Vortice.Direct3D11/3.8.1": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-mysDbhXSTIF2YdNUOrzHVYKxTcSU2U9a30iLy3uTU8U3udl1jufaZZ3HRmyoFm7qVmRl2pu3aHjWmNUDo4ToXA==",
+      "path": "vortice.direct3d11/3.8.1",
+      "hashPath": "vortice.direct3d11.3.8.1.nupkg.sha512"
+    },
+    "Vortice.DirectX/3.8.1": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-EtlZXbbuSYugPOolL7lgSrRkE7Xmo8ttnrsuH3uZC+xEqpSBm7F1SQroyBjhkLZstV9eSwoXpNyKLZUrt/gtXQ==",
+      "path": "vortice.directx/3.8.1",
+      "hashPath": "vortice.directx.3.8.1.nupkg.sha512"
+    },
+    "Vortice.DXGI/3.8.1": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-To06vONM4kP/oBHVhsj2pd4Aj24oObiE2TyfvuPxThjpRBALgwh1qa61Fa2pVgKHyZDH3a3BbPRKekGRT+ae1A==",
+      "path": "vortice.dxgi/3.8.1",
+      "hashPath": "vortice.dxgi.3.8.1.nupkg.sha512"
+    },
+    "Vortice.Mathematics/2.0.0": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-I+ctNBG8qLWRlaQgLRiS08HZTiuTdvlrYhrxp5B7uOJHD0QQaDxRfrV0cq4xxKyj+9+jqJZMy28l/NwvsgyVlQ==",
+      "path": "vortice.mathematics/2.0.0",
+      "hashPath": "vortice.mathematics.2.0.0.nupkg.sha512"
+    }
+  },
+  "sourceCommits": [
+    {
+      "repo": "SharpGenTools/SharpGenTools",
+      "commit": "6990bcafe124a4c22515ad19cee5a081da8db67b"
+    },
+    {
+      "repo": "amerkoleci/Vortice.Windows",
+      "commit": "6f1300554c4894171dff06d89d139c5a39a741ad"
+    },
+    {
+      "repo": "amerkoleci/Vortice.Mathematics",
+      "commit": "af5830a6de7a1699e658ed07233fff013b0a8a72"
+    }
+  ]
+}

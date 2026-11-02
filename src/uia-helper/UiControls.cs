@@ -33,17 +33,21 @@ internal static class UiControls
         var finite = !rect.IsEmpty && new[] {rect.X, rect.Y, rect.Width, rect.Height}.All(double.IsFinite);
         return new {
             runtimeId = string.Join(".", element.GetRuntimeId()), name = current.Name,
+            nativeWindowHandle = current.NativeWindowHandle == 0 ? null : ((uint)current.NativeWindowHandle).ToString(System.Globalization.CultureInfo.InvariantCulture),
             automationId = current.AutomationId, controlType = current.ControlType.ProgrammaticName,
             className = current.ClassName, enabled = current.IsEnabled, offscreen = current.IsOffscreen,
             sensitive = hidden, value = value?.Length > 8192 ? value[..8192] : value, toggle, selected, expansion,
             patterns = element.GetSupportedPatterns().Select(p => p.ProgrammaticName).ToArray(),
-            bounds = finite ? new double[] {rect.X, rect.Y, rect.Width, rect.Height} : null
+            bounds = finite ? new double[] {rect.X, rect.Y, rect.Width, rect.Height} : null,
+            nativeBounds = WindowInteractions.NativeBounds((nint)current.NativeWindowHandle,processId),
+            coordinateSystem = "physical_screen_pixels"
         };
     }
 
     private static string Digest(object observed) => ProTools.Hash(JsonSerializer.Serialize(observed));
 
     internal static Task<object> ReadAsync(JsonElement r) => Task.Run<object>(() => {
+        using var dpi=new WindowInteractions.DpiScope();
         ProTools.GuardProject(r);
         var processId=ProTools.I(r,"processId");
         var instance=ProTools.S(r,"expectedInstance");
@@ -55,6 +59,26 @@ internal static class UiControls
         while (Snapshots.Count >= 8) Snapshots.TryRemove(Snapshots.OrderBy(p => p.Value.Created).First().Key, out _);
         var roots = AutomationElement.RootElement.FindAll(TreeScope.Children,
             new PropertyCondition(AutomationElement.ProcessIdProperty, processId));
+        var scoped = new List<AutomationElement>();
+        var rootId = ProTools.Optional(r,"rootAutomationId");
+        if (rootId != null) {
+            // Search breadth first within the caller's requested depth. Native
+            // document panes can be deeper than dock panes after tab docking.
+            // Preserve the process boundary and 500-element search budget.
+            var pending = new Queue<(AutomationElement Element,int Depth)>();
+            foreach(AutomationElement window in roots)pending.Enqueue((window,0));
+            var visited=0;
+            var rootWalker=TreeWalker.ControlViewWalker;
+            while(pending.Count>0&&visited++<500) {
+                var (element,depth)=pending.Dequeue();
+                if(element.Current.ProcessId!=processId)continue;
+                if(element.Current.AutomationId==rootId){scoped.Add(element);continue;}
+                if(depth>=maxDepth)continue;
+                var child=rootWalker.GetFirstChild(element);
+                while(child!=null&&pending.Count<500){pending.Enqueue((child,depth+1));child=rootWalker.GetNextSibling(child);}
+            }
+            if(scoped.Count!=1)throw new InvalidOperationException(scoped.Count==0?"UI_SCOPE_NOT_FOUND: choose an observed root automation ID":"UI_SCOPE_AMBIGUOUS: multiple roots share this automation ID");
+        } else foreach(AutomationElement window in roots)scoped.Add(window);
         var entries = new Dictionary<string, Entry>();
         var nodes = new List<object>();
         var walker = TreeWalker.ControlViewWalker;
@@ -76,7 +100,7 @@ internal static class UiControls
             }
             if (child != null) truncated = true;
         }
-        foreach (AutomationElement window in roots) {
+        foreach (AutomationElement window in scoped) {
             if (nodes.Count >= limit) { truncated = true; break; }
             try { Walk(window, null, 0); }
             catch (ElementNotAvailableException) { truncated = true; }
@@ -89,6 +113,7 @@ internal static class UiControls
     });
 
     internal static Task<object> ActAsync(JsonElement r) => Task.Run<object>(() => {
+        using var dpi=new WindowInteractions.DpiScope();
         ProTools.Confirm(r);
         if (!Snapshots.TryGetValue(ProTools.S(r, "snapshotId"), out var snapshot) ||
             DateTimeOffset.UtcNow - snapshot.Created > TimeSpan.FromMinutes(5))

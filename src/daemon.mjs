@@ -5,18 +5,10 @@ import { Engine } from './engine.mjs';
 import { PIPE, ROOT } from './client.mjs';
 
 await fs.mkdir(path.join(ROOT, 'state', 'receipts'), { recursive: true });
-const lockPath = path.join(ROOT, 'state', 'daemon.lock');
-const lockValue = JSON.stringify({ pid: process.pid, created: new Date().toISOString() });
-try { await fs.writeFile(lockPath, lockValue, { flag: 'wx' }); }
-catch (e) {
-  if (e.code !== 'EEXIST') throw e;
-  const before = await fs.readFile(lockPath, 'utf8'); const owner = JSON.parse(before);
-  let alive = true; try { process.kill(owner.pid, 0); } catch (failure) { if (failure.code === 'ESRCH') alive = false; }
-  if (alive) process.exit(0);
-  if (await fs.readFile(lockPath, 'utf8') !== before) throw new Error('Companion lock changed; reconcile owner');
-  await fs.unlink(lockPath); await fs.writeFile(lockPath, lockValue, { flag: 'wx' });
-}
-const engine = new Engine(ROOT);
+// Windows named-pipe binding is exclusive and the OS releases it on process exit.
+// Claim it before opening/recovering the job database. Legacy daemon.lock files
+// are no longer ownership evidence and are left untouched, including corrupt ones.
+let engine;
 const server = net.createServer(socket => {
   socket.setEncoding('utf8'); let buffer = ''; let handled = false;
   socket.on('error', () => {});
@@ -43,7 +35,6 @@ const server = net.createServer(socket => {
         case 'shutdown':
           if (engine.active.size || engine.db.prepare("SELECT count(*) n FROM jobs WHERE state='queued'").get().n) throw new Error('Jobs remain active/queued; wait or cancel before shutdown');
           result = { stopped: true }; server.close(); engine.close();
-          if (await fs.readFile(lockPath, 'utf8') === lockValue) await fs.unlink(lockPath);
           break;
         default: throw new Error('Unknown companion action');
       }
@@ -51,5 +42,15 @@ const server = net.createServer(socket => {
     } catch (e) { socket.end(JSON.stringify({ id: request?.id ?? null, error: e.message }) + '\n'); }
   });
 });
-server.listen(PIPE, () => console.error(JSON.stringify({ event: 'ready', pid: process.pid, pipe: PIPE })));
-server.on('error', e => { console.error(e); process.exitCode = 1; });
+server.on('error', e => {
+  if (e.code === 'EADDRINUSE') return; // Another starter owns the same companion.
+  console.error(e); process.exitCode = 1;
+});
+server.listen(PIPE, () => {
+  try {
+    engine = new Engine(ROOT);
+    console.error(JSON.stringify({ event: 'ready', pid: process.pid, pipe: PIPE }));
+  } catch (e) {
+    console.error(e); process.exitCode = 1; server.close();
+  }
+});

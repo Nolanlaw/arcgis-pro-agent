@@ -1,16 +1,33 @@
 using System.Globalization;
 using System.Text.Json;
 using ArcGIS.Core.Data;
+using ArcGIS.Core.Data.Parcels;
 using ArcGIS.Core.Geometry;
 using ArcGIS.Desktop.Core;
 using ArcGIS.Desktop.Editing;
 using ArcGIS.Desktop.Editing.Attributes;
+using ArcGIS.Desktop.Extensions;
 using ArcGIS.Desktop.Mapping;
 
 namespace ProConnector;
 
 internal static partial class ProTools
 {
+    private static ParcelLayer? ParcelOwner(FeatureClass table) {
+        if(!table.IsControllerDatasetSupported())return null;
+        var controllers=table.GetControllerDatasets();
+        try {
+            var names=controllers.OfType<ParcelFabric>().Select(p=>p.GetName()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if(names.Count==0)return null;
+            using var source=table.GetDatastore();var sourcePath=source.GetPath();var matches=new List<ParcelLayer>();
+            foreach(var layer in View().Map.GetLayersAsFlattenedList().OfType<ParcelLayer>()) {
+                using var fabric=layer.GetParcelFabric();using var store=fabric.GetDatastore();
+                if(names.Contains(fabric.GetName())&&sourcePath!=null&&sourcePath.Equals(store.GetPath()))matches.Add(layer);
+            }
+            return matches.Count==1?matches[0]:throw new ArgumentException("INVALID_REQUEST: load the unique matching parcel fabric layer before merging parcel features");
+        } finally {foreach(var dataset in controllers)dataset.Dispose();}
+    }
+
     private static object QueryGeometry(JsonElement r) {
         GuardProject(r);
         var ids=Ids(r);if(ids.Length is <1 or >20)throw new ArgumentException("INVALID_REQUEST: Provide 1..20 explicit object IDs");
@@ -84,8 +101,25 @@ internal static partial class ProTools
             case "merge":
                 var source=long.Parse(S(r,"attributeSourceId"),CultureInfo.InvariantCulture);
                 if(ids.Length<2||!ids.Contains(source))throw new ArgumentException("INVALID_REQUEST: Merge needs two IDs and an included attribute source");
-                var inspector=new Inspector();inspector.Load(layer,source);
-                operation.Merge(layer,ids,inspector);break;
+                var parcel=ParcelOwner(table);
+                if(parcel!=null) {
+                    if(definition.GetShapeType()!=GeometryType.Polygon)throw new ArgumentException("INVALID_REQUEST: record-aware parcel merge requires parcel polygons");
+                    var record=parcel.GetActiveRecord()??throw new ArgumentException("INVALID_REQUEST: activate a parcel record before merging parcels");
+                    var shapes=new List<Geometry>();
+                    using(var rows=layer.Search(new QueryFilter{ObjectIDs=ids}))while(rows.MoveNext()){using var feature=(Feature)rows.Current;if(feature["RetiredByRecord"]!=DBNull.Value&&feature["RetiredByRecord"]!=null)throw new ArgumentException("INVALID_REQUEST: historical parcels cannot be merged");shapes.Add(feature.GetShape());}
+                    using var attributeCursor=layer.Search(new QueryFilter{ObjectIDs=[source]});
+                    if(!attributeCursor.MoveNext())throw new InvalidOperationException("STALE_CONTEXT: merge attribute source is absent");
+                    using var attributesRow=attributeCursor.Current;
+                    var values=definition.GetFields().Where(f=>f.IsEditable&&f.FieldType is not (FieldType.OID or FieldType.Geometry or FieldType.GlobalID)&&f.Name is not ("CreatedByRecord" or "RetiredByRecord"))
+                        .ToDictionary(f=>f.Name,f=>attributesRow[f.Name],StringComparer.OrdinalIgnoreCase);
+                    values["CreatedByRecord"]=record.Guid;values["RetiredByRecord"]=DBNull.Value;
+                    var selection=SelectionSet.FromDictionary(new Dictionary<MapMember,List<long>>{{layer,ids.ToList()}});
+                    operation.RetireFeaturesToRecord(parcel,selection,record);
+                    operation.Create(layer,GeometryEngine.Instance.Union(shapes),values);
+                } else {
+                    var inspector=new Inspector();inspector.Load(layer,source);operation.Merge(layer,ids,inspector);
+                }
+                break;
             default:throw new ArgumentException("INVALID_REQUEST: Unknown geometry operation");
         }
         var countBefore=table.GetCount();

@@ -28,7 +28,7 @@ function bridgeOnce(processId, request) {
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(`\\\\.\\pipe\\CodexArcGISPro-${processId}`);
     let buffer = '';
-    const timeout = request.action === 'run_gp_generic' ? 86400000 : request.action === 'run_geoprocessing' ? 120000 : ['export_map', 'export_layout', 'save_edits', 'save_project'].includes(request.action) ? 60000 : 15000;
+    const timeout = ['run_gp_generic','animation_export'].includes(request.action) ? 86400000 : ['open_project','run_geoprocessing','task_import','task_export','presentation_export','knowledge_create','knowledge_query','knowledge_link_chart','exploration_create','exploration_remove','parcel_record_create','parcel_activate_record','parcel_build','animation_create','animation_keyframe','animation_remove_keyframe','animation_view_filter','animation_export'].includes(request.action) ? 120000 : ['export_map', 'export_layout', 'save_edits', 'save_project','open_project_object'].includes(request.action) ? 60000 : 15000;
     const timer = setTimeout(() => socket.destroy(new Error('Pro connector timed out; check whether Pro is busy. A timed-out change may still complete; read current state before retrying.')), timeout);
     socket.setEncoding('utf8');
     let connected = false;

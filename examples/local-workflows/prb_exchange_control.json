@@ -1,0 +1,25 @@
+{
+  "schema": "prb-exchange/v1",
+  "origin": "Synthetic acceptance control derived from published process rules; no original field observations",
+  "exchangeSchemaVersion": "DD2006-06",
+  "sheetCode": "I47C001001",
+  "sourceWkid": 4490,
+  "targetWkid": 4541,
+  "units": {"Q@4":"合成第四纪控制单元", "J@2s":"合成侏罗纪控制单元"},
+  "boundaryCodes": {"实测整合地质界线":"公开标准列举的界线类型；本例为合成接触关系"},
+  "points": [
+    {"pointId":"D0001","routeId":"L0001","coordinates":[96.2,35.2],"unitCode":"Q@4","description":"合成路线起点"},
+    {"pointId":"D0002","routeId":"L0001","coordinates":[96.4,35.2],"unitCode":"J@2s","description":"合成路线终点"}
+  ],
+  "routes": [
+    {"routeId":"L0001","fromPoint":"D0001","toPoint":"D0002","sequence":1,"coordinates":[[96.2,35.2],[96.3,35.2]],"description":"第一段连续观察"},
+    {"routeId":"L0001","fromPoint":"D0001","toPoint":"D0002","sequence":2,"coordinates":[[96.3,35.2],[96.4,35.2]],"description":"第二段连续观察"}
+  ],
+  "boundaries": [
+    {"routeId":"L0001","anchorPoint":"D0001","sequence":1,"coordinates":[[96.3,35.15],[96.3,35.25]],"leftUnit":"Q@4","rightUnit":"J@2s","boundaryCode":"实测整合地质界线","boundaryName":"合成整合接触","subtype":0}
+  ],
+  "polygons": [
+    {"sourceId":"U1","unitCode":"Q@4","name":"合成第四纪控制单元","era":"Q@4","subtype":0,"coordinates":[[96.15,35.15],[96.15,35.25],[96.3,35.25],[96.3,35.15],[96.15,35.15]]},
+    {"sourceId":"U2","unitCode":"J@2s","name":"合成侏罗纪控制单元","era":"J@2s","subtype":0,"coordinates":[[96.3,35.15],[96.3,35.25],[96.45,35.25],[96.45,35.15],[96.3,35.15]]}
+  ]
+}

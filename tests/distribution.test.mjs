@@ -74,6 +74,29 @@ test('a running Pro blocks first real-profile installation and existing mismatch
   assert.equal(await fs.readFile(target,'utf8'),'keep-existing');
 });
 
+test('a 0.9 package requires the model adapter and every declared UIA runtime DLL',async()=>{
+  const {root}=await configurableFixture();
+  const file=path.join(root,'manifest.json'),manifest=JSON.parse(await fs.readFile(file,'utf8'));
+  manifest.version='0.9.0';
+  const extra=['src/gp_workflow.py','src/uia_client.mjs','src/gp_values.py','src/section_path.py',
+    'src/native_models.py','docs/coverage-current.json','runtime/uia/ArcGISAgentUIA.dll',
+    'runtime/uia/ArcGISAgentUIA.runtimeconfig.json','runtime/uia/WgcSharp.dll'];
+  const deps={runtimeTarget:{name:'test-runtime'},targets:{'test-runtime':{
+    'helper/1':{runtime:{'ArcGISAgentUIA.dll':{}}},'wgc/1':{runtime:{'lib/WgcSharp.dll':{}}}}}};
+  for(const relative of [...extra,'runtime/uia/ArcGISAgentUIA.deps.json']){
+    const bytes=Buffer.from(relative.endsWith('.deps.json')?JSON.stringify(deps):'fixture');
+    await fs.mkdir(path.dirname(path.join(root,relative)),{recursive:true});
+    await fs.writeFile(path.join(root,relative),bytes);
+    manifest.files.push({path:relative,bytes:bytes.length,sha256:crypto.createHash('sha256').update(bytes).digest('hex')});
+  }
+  await fs.writeFile(file,JSON.stringify(manifest));
+  assert.equal((await verifyIntegrity(root)).version,'0.9.0');
+  for(const missing of ['src/native_models.py','runtime/uia/WgcSharp.dll']){
+    await fs.writeFile(file,JSON.stringify({...manifest,files:manifest.files.filter(f=>f.path!==missing)}));
+    await assert.rejects(verifyIntegrity(root),/PACKAGE_MANIFEST_INCOMPLETE/);
+  }
+});
+
 test('isolated installation copies the real payload idempotently without touching real Documents',async()=>{
   const root=await temporary('unit isolated '),profile=path.join(root,'clean-profile');
   await fs.mkdir(path.join(root,'addin'),{recursive:true});await fs.writeFile(path.join(root,'addin/LocalProConnector.esriAddinX'),'checked-payload');

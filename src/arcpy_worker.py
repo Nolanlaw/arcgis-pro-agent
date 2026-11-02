@@ -4,10 +4,12 @@ Arbitrary scripts run as the current Windows user, not inside a security sandbox
 The caller supplies a reviewed project-local script, explicit inputs and outputs.
 """
 import json
+import os
 from pathlib import Path
 import runpy
 import sys
 import traceback
+import tempfile
 
 sys.stdout.reconfigure(encoding="utf-8")
 request_path = Path(sys.argv[1]).resolve()
@@ -15,9 +17,20 @@ request = json.loads(request_path.read_text(encoding="utf-8"))
 result_path = request_path.with_suffix(".result.json")
 result = {"execution_status": "failed", "verification_status": "unverified", "persistence_status": "unverified"}
 try:
-    import arcpy
-    arcpy.env.overwriteOutput = False
+    # Each child owns its TEMP before ArcPy/native libraries initialize. Native
+    # image tools may use fixed intermediate names even with an explicit output.
+    worker_temp = request_path.parent / (request_path.stem + ".temp")
+    worker_temp.mkdir(exist_ok=False)
+    for variable in ("TEMP", "TMP", "ARCTMPDIR"):
+        os.environ[variable] = str(worker_temp)
+    tempfile.tempdir = str(worker_temp)
+    result["temporary_workspace"] = str(worker_temp)
     mode = request["mode"]
+    pure_model = mode in ('model_create', 'model_inspect')
+    if not pure_model:
+        import arcpy
+        arcpy.env.overwriteOutput = False
+        arcpy.env.scratchWorkspace = str(worker_temp)
     if mode == "catalog":
         result["install"] = arcpy.GetInstallInfo()
         result["tools"] = sorted(arcpy.ListTools())
@@ -52,10 +65,19 @@ try:
         result["note"] = "License status only; real tools must be tested separately."
     elif mode == "describe":
         result["tool"] = request["tool"]
-        result["parameters"] = [{"index": i, "name": p.name, "label": p.displayName, "datatype": str(p.datatype),
-            "direction": p.direction, "required": p.parameterType, "multivalue": p.multiValue,
-            "default": p.valueAsText, "dependencies": list(p.parameterDependencies or []),
-            "filter": {"type": p.filter.type, "values": list(p.filter.list or [])} if p.filter is not None else None} for i, p in enumerate(arcpy.GetParameterInfo(request["tool"]))]
+        result['parameters'] = []
+        call_index = result_index = 0
+        for index, p in enumerate(arcpy.GetParameterInfo(request['tool'])):
+            output = p.direction.lower() == 'output'
+            derived = output and p.parameterType.lower() == 'derived'
+            result['parameters'].append({'index':index, 'callIndex':None if derived else call_index,
+                'resultIndex':result_index if output else None, 'name':p.name, 'label':p.displayName,
+                'datatype':str(p.datatype), 'direction':p.direction, 'required':p.parameterType,
+                'multivalue':p.multiValue, 'default':p.valueAsText, 'dependencies':list(p.parameterDependencies or []),
+                'filter':{'type':p.filter.type,'values':list(p.filter.list or [])} if p.filter is not None else None})
+            call_index += int(not derived)
+            result_index += int(output)
+        result['parameterOrder'] = 'Build positional arguments by callIndex; derived outputs have no callable argument. Read result values by resultIndex.'
     elif mode in ("toolbox_catalog", "toolbox_run"):
         from drillholes import sha
         root = request_path.parents[2]
@@ -99,13 +121,16 @@ try:
     elif mode in ("reproject", "geometry_audit"):
         from spatial import reproject_checked, geometry_audit
         result.update(reproject_checked(arcpy, request) if mode == "reproject" else geometry_audit(arcpy, request))
-    elif mode in ("drillhole_intake", "drillhole_trace", "batch_layout", "section_book", "section", "contacts", "geology_model", "model_section"):
+    elif mode in ("drillhole_intake", "drillhole_trace", "batch_layout", "section_book", "section", "contacts", "geology_model", "real_mine", "model_section"):
         from drillholes import intake_package, generate_geometry, sha
         for frozen in request.get("inputDigests", []):
             if sha(frozen["path"]) != frozen["sha256"]:
                 raise ValueError("SOURCE_DRIFT: prepared input changed before the worker read")
         root = request_path.parents[2]
-        if mode == "section_book":
+        if mode == "real_mine":
+            from real_mine_native import build_native_mine
+            result.update(build_native_mine(arcpy, root, request))
+        elif mode == "section_book":
             from cartography import section_book
             result.update(section_book(arcpy,root,request))
         elif mode == "contacts":
@@ -164,8 +189,8 @@ try:
     else:
         raise ValueError("Unknown worker mode")
     result["execution_status"] = "succeeded"
-    result["messages"] = arcpy.GetMessages()
-    result["warning_count"] = len([line for line in arcpy.GetMessages(1).splitlines() if line.strip()])
+    result['messages'] = '' if pure_model else arcpy.GetMessages()
+    result['warning_count'] = 0 if pure_model else len([line for line in arcpy.GetMessages(1).splitlines() if line.strip()])
 except BaseException as exc:
     result["error"] = str(exc)
     result["traceback"] = traceback.format_exc()

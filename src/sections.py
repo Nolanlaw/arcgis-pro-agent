@@ -72,8 +72,19 @@ def build_section(arcpy, root, request):
     root = Path(root).resolve()
     manifest_path = resolve_safe_path(root, request["geometryPath"])
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    start, end, width = request["start"], request["end"], request["halfWidth"]
-    _frame(start, end)
+    baseline, width = request.get('baseline'), request['halfWidth']
+    if baseline is not None:
+        from section_path import project_path_corridor
+        if 'start' in request or 'end' in request:
+            raise ValueError('Choose baseline or start/end, not both')
+        # Validate the complete finite baseline before creating any output.
+        project_path_corridor([(0, 0, 0, 0), (0, 0, 0, 1)], baseline, width)
+        start, end = baseline[0], baseline[-1]
+        project = lambda points: project_path_corridor(points, baseline, width)
+    else:
+        start, end = request['start'], request['end']
+        _frame(start, end)
+        project = lambda points: project_corridor(points, start, end, width)
     if not math.isfinite(width) or width <= 0:
         raise ValueError("Positive finite section half-width required")
     entries = []
@@ -106,9 +117,18 @@ def build_section(arcpy, root, request):
                         points = [(p.X, p.Y, p.Z, p.M) for p in part if p is not None]
                         if len(points) < 2:
                             continue
-                        for piece in project_corridor(points, start, end, width):
+                        for piece in project(points):
                             yield kind, str(attrs.get("hole_id", "")), encoded, piece
 
+    # Unknown/local coordinates otherwise inherit ArcGIS's very large default
+    # false origin. A finer resolution alone can put ordinary section values
+    # outside that integer grid. Bound the native grid to the actual projection.
+    bounds = None
+    for _, _, _, piece in sections():
+        for x, y in piece['section']:
+            bounds = [x, y, x, y] if bounds is None else [min(bounds[0], x), min(bounds[1], y), max(bounds[2], x), max(bounds[3], y)]
+    bounds = bounds or [0, 0, 1, 1]
+    domain = ' '.join(format(v + sign, '.17g') for v, sign in zip(bounds, (-1, -1, 1, 1)))
     output = resolve_safe_path(root, request["outputPath"], must_exist=False)
     output.mkdir(parents=True, exist_ok=False)
     arcpy.management.CreateFileGDB(str(output), "section.gdb")
@@ -117,16 +137,27 @@ def build_section(arcpy, root, request):
              ("world_segments", "POLYLINE", entries[0][3], True))
     paths = {}
     for name, shape, sr, world in specs:
-        arcpy.management.CreateFeatureclass(gdb, name, shape, has_z="ENABLED" if world else "DISABLED", has_m="ENABLED" if world else "DISABLED", spatial_reference=sr)
+        if world:
+            arcpy.management.CreateFeatureclass(gdb, name, shape, has_z='ENABLED', has_m='ENABLED', spatial_reference=sr)
+        else:
+            with arcpy.EnvManager(XYDomain=domain, XYResolution=0.000001, XYTolerance=0.00001):
+                arcpy.management.CreateFeatureclass(gdb, name, shape)
         target = str(Path(gdb) / name)
         paths[name] = target
         for field, typ, size in (("piece_id", "LONG", None), ("kind", "TEXT", 20), ("hole_id", "TEXT", 512), ("source_json", "TEXT", 4000),
                                  ("depth_from", "DOUBLE", None), ("depth_to", "DOUBLE", None), ("offset_from", "DOUBLE", None), ("offset_to", "DOUBLE", None)):
             arcpy.management.AddField(target, field, typ, field_length=size)
+        if baseline is not None:
+            for field, typ in (('path_segment', 'LONG'), ('ambiguous', 'SHORT'), ('distance_from', 'DOUBLE'), ('distance_to', 'DOUBLE')):
+                arcpy.management.AddField(target, field, typ)
     fields = ["SHAPE@", "piece_id", "kind", "hole_id", "source_json", "depth_from", "depth_to", "offset_from", "offset_to"]
+    if baseline is not None:
+        fields += ['path_segment', 'ambiguous', 'distance_from', 'distance_to']
     counts = {}
     for name, _, sr, world in specs:
         written = 0
+        if not world:
+            sr = arcpy.Describe(paths[name]).spatialReference
         with arcpy.da.InsertCursor(paths[name], fields) as cursor:
             for index, (kind, hole, encoded, piece) in enumerate(sections(), 1):
                 a, b = piece["section"]
@@ -136,10 +167,13 @@ def build_section(arcpy, root, request):
                 if world:
                     geom = arcpy.Polyline(arcpy.Array([arcpy.Point(*p) for p in piece["world"]]), sr, True, True)
                 elif degenerate:
-                    geom = arcpy.PointGeometry(arcpy.Point(*a))
+                    geom = arcpy.PointGeometry(arcpy.Point(*a), sr)
                 else:
-                    geom = arcpy.Polyline(arcpy.Array([arcpy.Point(*p) for p in piece["section"]]))
-                cursor.insertRow([geom, index, kind, hole, encoded, piece["world"][0][3], piece["world"][1][3], *piece["offset"]])
+                    geom = arcpy.Polyline(arcpy.Array([arcpy.Point(*p) for p in piece["section"]]), sr)
+                values = [geom, index, kind, hole, encoded, piece['world'][0][3], piece['world'][1][3], *piece['offset']]
+                if baseline is not None:
+                    values += [piece['segment_index'], int(piece['ambiguous']), *piece.get('distance', list(map(abs, piece['offset'])))]
+                cursor.insertRow(values)
                 written += 1
         counts[name] = int(arcpy.management.GetCount(paths[name])[0])
         if counts[name] != written:
@@ -153,5 +187,12 @@ def build_section(arcpy, root, request):
             "coordinateMetadata": manifest["coordinateMetadata"], "start": start, "end": end, "halfWidthMetres": width,
             "sectionAxes": {"x": "distance along baseline in metres", "y": "source elevation in metres", "spatialReference": "local section coordinates; not source CRS"},
             "datasets": paths, "counts": counts, "limits": manifest.get("limits", []) + ["Finite corridor projection; no trajectory or geological extrapolation."]}
+    meta['sectionXYResolution'] = arcpy.Describe(paths['section_lines']).spatialReference.XYResolution
+    if baseline is not None:
+        meta.update(method='finite_polyline_nearest_segment_projection', baseline=baseline,
+                    baselineLengthMetres=sum(math.dist(a, b) for a, b in zip(baseline, baseline[1:])),
+                    segmentIndexBase=0, endpointCaps='round',
+                    ambiguity='Equal-distance ties choose the earlier segment and are marked in each output feature. Do not join across path_segment changes; station may jump at a bend.')
+        meta['sectionAxes']['x'] = 'cumulative distance along the finite XY baseline in metres'
     write_json(output / "section.json", meta)
     return {"section": meta, "outputs": [str(output / "section.json"), *paths.values()], "verification_status": "passed", "persistence_status": "gis_counts_readback_verified"}

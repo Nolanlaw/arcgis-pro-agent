@@ -160,11 +160,13 @@ def _normalise_parameter(p: dict, index: int) -> tuple[dict | None, str | None]:
 
 # What has actually been verified in ArcGIS Pro 3.7 (generate -> ImportToolbox -> run on data):
 # Linear/branched dependencies with feature-class, table and raster intermediate datasets.
-# These patterns remain rejected until real execution is established: feeding a step output / model parameter into a MULTI-INPUT
-# parameter (5 encodings of Intersect's `in_features`), and intermediates that are folders, files
+# Merge reference arrays were executed with two branches after matching native
+# connection_type=Parameter on intermediate variables (Pro 3.7, 2026-10-31).
+# Other unverified multi-input encodings and intermediates that are folders, files
 # or layers (Export -> Train -> Detect deep learning; Select By Location). A model that cannot
 # validate when run as a tool is worse than no model, so these are refused up front.
 _VERIFIED_INTERMEDIATE = {"DEFeatureClass", "DETable", "DERasterDataset"}
+_SCALAR_INTERMEDIATE = {'GPVariant', 'GPBoolean', 'GPString', 'GPLong', 'GPDouble', 'GPType'}
 _MULTI_INPUT = {
     "analysis.Intersect": "in_features",
     "analysis.Union": "in_features",
@@ -173,6 +175,7 @@ _MULTI_INPUT = {
     "management.Append": "inputs",
     "management.MosaicToNewRaster": "input_rasters",
     "management.CompositeBands": "in_rasters",
+    "mb.CollectValues": "in_value",
 }
 _USE_PYT = ("Use the staged worker.workflow DAG for this workflow, or pass allow_unverified=True "
             "if you have a Pro-authored model of the same chain to match.")
@@ -200,13 +203,15 @@ def _build_model(
             "id": vid,
             "title": f"$rc:model.element{vid}",
             "connection_type": "Parameter",
+            "marked": "true",
             "param_name": spec["name"],
         }
-        if spec["direction"] == "Output":
+        if spec['direction'] == 'Output' and spec['parameter_type'] == 'derived':
+            variable.pop('marked', None)
+            variable['intermediate'] = 'true'
+        elif spec["direction"] == "Output":
             variable["altered"] = "true"
             variable["direction"] = "out"
-        else:
-            variable["marked"] = "true"
         if spec.get("default") is not None:
             variable["value"] = spec["default"]
 
@@ -220,11 +225,34 @@ def _build_model(
     # (step number, tool parameter) -> variable, for outputs a later step reads by name
     # as {{stepN.param}} - e.g. the .dlpk a training tool derives next to its folder.
     step_named_var: dict[tuple[int, str], str] = {}
+    multi_variables = {param_var[p['name']] for p in parameters if p.get('multi_value')}
+
+    def resolve_reference(token, number):
+        if token in param_var:
+            return param_var[token], None
+        named = re.fullmatch(r"step(\d+)\.(\w+)", token)
+        if named:
+            key = (int(named.group(1)), named.group(2))
+            if key in step_named_var:
+                return step_named_var[key], None
+            return None, f"Step #{number} references {{{{{token}}}}}, but that named output has not been declared."
+        match = re.fullmatch(r"step(\d+)", token)
+        if match and int(match.group(1)) in step_output_var:
+            return step_output_var[int(match.group(1))], None
+        return None, f"Step #{number}: {{{{{token}}}}} matches no parameter or earlier step output."
+
     for n, step in enumerate(steps, start=1):
-        tool_name = step.get("tool")
+        tool_name = step.get('tool')
+        model_name = step.get('model')
+        if model_name and tool_name:
+            return None, f'Step #{n}: choose a tool or a bundled model.'
+        if model_name and not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', str(model_name)):
+            return None, f'Step #{n}: model must be a bundled model identifier.'
+        if model_name:
+            tool_name = str(model_name)
         if not tool_name:
             return None, f"Step #{n} is missing 'tool' (e.g. 'analysis.Buffer')."
-        if "." not in str(tool_name):
+        if not model_name and "." not in str(tool_name):
             return None, (
                 f"Step #{n}: tool must be a dotted system name like "
                 f"'analysis.Buffer' or 'management.Dissolve', got {tool_name!r}."
@@ -242,37 +270,52 @@ def _build_model(
             "system_tool": str(tool_name),
             "params": {},
         }
+        if model_name:
+            process.pop('system_tool')
+            process.update(tool_type='ModelTool', path=str(model_name))
+        preconditions = step.get('preconditions', [])
+        if not isinstance(preconditions, list) or len(preconditions) > 32:
+            return None, f'Step #{n}: preconditions must be a list of references.'
+        prerequisite_ids = []
+        for raw in preconditions:
+            ref = _REF.fullmatch(raw) if isinstance(raw, str) else None
+            if not ref:
+                return None, f'Step #{n}: a precondition must reference a parameter or earlier output.'
+            vid, problem = resolve_reference(ref.group(1), n)
+            if problem:
+                return None, problem
+            prerequisite_ids.append(vid)
+        if prerequisite_ids:
+            process['precondition_id'] = prerequisite_ids[0] if len(prerequisite_ids) == 1 else prerequisite_ids
+        if tool_name == 'mb.IterateCount':
+            values = step.get('params') or {}
+            if any(k not in values for k in ('from', 'to', 'increment')) or values.get('increment') in (0, '0'):
+                return None, f'Step #{n}: a finite For requires explicit from, to and nonzero increment.'
 
         for key, raw in (step.get("params") or {}).items():
+            if (tool_name, key) in [('management.Merge', 'inputs'), ('mb.CollectValues', 'in_value')]:
+                values = raw if isinstance(raw, list) else [raw]
+                refs = [_REF.match(value) if isinstance(value, str) else None for value in values]
+                if any(refs):
+                    if not all(refs):
+                        return None, f"Step #{n}: multivalue inputs cannot mix references and literals; declare each input as a model parameter."
+                    ids = []
+                    for ref in refs:
+                        vid, problem = resolve_reference(ref.group(1), n)
+                        if problem:
+                            return None, problem
+                        ids.append(vid)
+                    if len(ids) > 1 and any(vid in multi_variables for vid in ids):
+                        return None, f'Step #{n}: a multivalue variable must be supplied as the sole reference.'
+                    process['params'][key] = {'altered': 'true', 'element_id': ids[0] if len(ids) == 1 and ids[0] in multi_variables else ids}
+                    continue
             ref = _REF.match(str(raw)) if isinstance(raw, str) else None
             if ref:
-                token = ref.group(1)
-                if token in param_var:
-                    process["params"][key] = {"element_id": param_var[token]}
-                    continue
-                named = re.fullmatch(r"step(\d+)\.(\w+)", token)
-                if named:
-                    key_ = (int(named.group(1)), named.group(2))
-                    if key_ not in step_named_var:
-                        return None, (
-                            f"Step #{n} references {{{{{token}}}}}, but step {key_[0]} declared "
-                            f"no output '{key_[1]}' (list it under 'extra_outputs')."
-                        )
-                    process["params"][key] = {"element_id": step_named_var[key_]}
-                    continue
-                m = re.fullmatch(r"step(\d+)", token)
-                if m:
-                    idx = int(m.group(1))
-                    if idx not in step_output_var:
-                        return None, (
-                            f"Step #{n} references {{{{step{idx}}}}}, which has not "
-                            f"produced an output yet."
-                        )
-                    process["params"][key] = {"element_id": step_output_var[idx]}
-                    continue
-                return None, (
-                    f"Step #{n}: {{{{{token}}}}} matches no parameter and no earlier step."
-                )
+                vid, problem = resolve_reference(ref.group(1), n)
+                if problem:
+                    return None, problem
+                process['params'][key] = {'element_id': vid}
+                continue
             process["params"][key] = {"value": raw}
 
         # The step's declared output: either straight into a tool parameter
@@ -295,21 +338,29 @@ def _build_model(
                 # `datatype` the NEXT step fails validation with "The value is
                 # not a Feature Class". Both verified empirically.
                 fmt = _FOLDER_VALUE_FMT if inter_dt in _FOLDER_TYPES else _INTERMEDIATE_VALUE_FMT
-                mb.variables.append(
-                    {
+                variable = {
                         "id": vid,
                         "title": f"$rc:model.element{vid}",
                         "altered": "true",
+                        "marked": "true",
+                        "connection_type": "Parameter",
+                        "derived": "true",
                         "intermediate": "true",
-                        "value": fmt.format(name=inter_name),
                         "datatype": {"type": inter_dt},
                     }
-                )
+                if inter_dt not in _SCALAR_INTERMEDIATE:
+                    variable['value'] = out_target if out_target is not None else fmt.format(name=inter_name)
+                if step.get('output_multivalue'):
+                    variable['datatype'] = {'type':'GPMultiValue','datatype':{'type':inter_dt}}
+                    multi_variables.add(vid)
+                mb.variables.append(variable)
             process["params"][out_key] = {
                 "altered": "true",
                 "direction": "out",
                 "element_id": vid,
             }
+            if tool_name == 'mb.CollectValues':
+                process['params'][out_key].pop('altered', None)
             step_output_var[n] = vid
 
         # Extra outputs: further parameters the tool writes or DERIVES (a trainer's
@@ -328,11 +379,17 @@ def _build_model(
                 "id": evid,
                 "title": f"$rc:model.element{evid}",
                 "altered": "true",
+                "marked": "true",
+                "connection_type": "Parameter",
+                "derived": "true",
                 "intermediate": "true",
                 "datatype": {"type": edt},
             }
             if extra.get("value"):
                 variable["value"] = extra["value"]
+            if extra.get('multi_value'):
+                variable['datatype'] = {'type':'GPMultiValue','datatype':{'type':edt}}
+                multi_variables.add(evid)
             mb.variables.append(variable)
             process["params"][key] = {"altered": "true", "direction": "out", "element_id": evid}
             step_named_var[(n, key)] = evid
@@ -349,7 +406,7 @@ def _unsupported(steps: list[dict]) -> str | None:
     for n, step in enumerate(steps, start=1):
         tool = str(step.get("tool") or "")
         key = _MULTI_INPUT.get(tool)
-        if key and key in (step.get("params") or {}):
+        if key and tool not in ('management.Merge', 'mb.CollectValues') and key in (step.get("params") or {}):
             raw = step["params"][key]
             items = raw if isinstance(raw, list) else [raw]
             if any(isinstance(i, str) and _REF.match(i) for i in items):
@@ -364,7 +421,7 @@ def _unsupported(steps: list[dict]) -> str | None:
             if what == "its output" and isinstance(output, str) and _REF.match(output):
                 continue  # a declared tool parameter, not an intermediate
             resolved = _resolve_datatype(alias)
-            if resolved not in _VERIFIED_INTERMEDIATE:
+            if resolved not in _VERIFIED_INTERMEDIATE | _SCALAR_INTERMEDIATE:
                 return (f"Step #{n} ({tool}): {what} is a {alias!r} intermediate; only feature-class "
                         f"table and raster intermediates have been verified to validate and run. {_USE_PYT}")
     return None
@@ -386,8 +443,9 @@ def create_model(
 ) -> dict:
     """Write a ``.atbx`` containing a real, editable ModelBuilder model.
 
-    Feature-class, table and raster intermediates are verified to run; multi-input tools
-    (Intersect, Union, Merge ...) fed from a reference and folder/file/layer intermediates
+    Feature/table/raster chains, Merge references, CollectValues, finite IterateCount,
+    scalar conditions, preconditions and bundled submodels have native execution cases.
+    Other multi-input tools (Intersect, Union ...) and folder/file/layer intermediates
     are refused with ``code="unsupported_model"`` (``allow_unverified=True`` overrides).
     ``register_in_project=True`` also adds the toolbox to the OPEN Pro project.
 
@@ -469,6 +527,11 @@ def create_model(
         "variables": mb.variables,
         "processes": mb.processes,
     }
+    iterators = [p for p in mb.processes if p.get('system_tool', '').startswith('mb.Iterate')]
+    if len(iterators) > 1:
+        return err('A model can contain one iterator; place additional iterators in bundled submodels.', code='multiple_iterators')
+    if iterators:
+        tool_model.update(iteration_type='Conditional', iteration_count='-1')
 
     # Canvas viewport. ModelBuilder auto-lays-out the nodes when the model is
     # first opened, so a diagram.xml is deliberately NOT written — generating one
@@ -592,8 +655,10 @@ def inspect_model(atbx_path: str) -> dict:
                         "title": resolve(p.get("title")),
                         "tool": p.get("system_tool"),
                         "tool_type": p.get("tool_type"),
+                        "path": p.get('path'),
+                        "preconditions": p.get('precondition_id'),
                         "wired": {
-                            k: (v.get("element_id") or v.get("value"))
+                            k: (v['element_id'] if 'element_id' in v else v.get('value'))
                             for k, v in (p.get("params") or {}).items()
                         },
                     }

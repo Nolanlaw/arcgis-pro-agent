@@ -17,7 +17,7 @@ MCP 集成检查在本仓库自己的目录下查询一个不存在的稳定作�
 
 ## 重建离线软件目录
 
-完整的 0.6.0 Release 可提供固定版本的 Node、Python 依赖与许可证。原生插件使用本次源码构建并验收的 0.7.0 文件，不从旧资产中替换回来。
+完整的既有 Release 可提供固定版本的 Node、Python 依赖与许可证。0.9.0 的原生插件从当前源码构建；UIA helper 使用已验收的 WGC 构建和完整依赖目录。
 
 ```powershell
 node scripts/build-share.mjs --assets "C:/GIS/ArcGISProAgent-build-assets" --native "C:/GIS/build/LocalProConnector.esriAddinX" --uia "C:/GIS/build/uia" --output "C:/GIS/build/package"
@@ -33,7 +33,7 @@ Python 行为检查使用 Pro 3.7 的 Python，运行 `python -m unittest discov
 
 ## 重建 Pro 原生插件
 
-0.7.0 插件保留 `arcgis-pro-agent/v1` 和 0.4.2 兼容握手，另外通过 `connectorBuild` 与 `features` 报告新增接口。构建需要 .NET 10 SDK 和合法 Pro 3.7 安装：
+0.9.0 插件保留 `arcgis-pro-agent/v1` 和 0.4.2 兼容握手，另外通过 `connectorBuild` 与 `features` 报告新增接口。构建需要 .NET 10 SDK 和合法 Pro 3.7 安装：
 
 ```powershell
 dotnet build vendor/arcgis-pro-mcp/addin/Connector.csproj -c Release -p:ProRoot="C:/Program Files/ArcGIS/Pro"
@@ -50,7 +50,7 @@ dotnet build src/uia-helper/UiaHelper.csproj -c Release -o "C:/GIS/build/uia"
 dotnet "C:/GIS/build/uia/ArcGISAgentUIA.dll" --probe
 ```
 
-`--uia` 指向已编译的 DLL、runtimeconfig 和 deps 三个文件所在目录。构建器将它们加入精确清单；0.7 安装包缺少 UIA 或 `gp_workflow.py` 时完整性检查拒绝安装。`--probe` 只核对运行时，不操作桌面。
+`--uia` 指向已编译 helper 的完整目录。构建器根据 deps 文件收集运行依赖，包括 WgcSharp、CsWinRT、Windows SDK 和 System.Drawing 依赖，并保留许可证。只复制主 DLL、runtimeconfig 和 deps 会遗漏截图依赖。`--probe` 只核对运行时，不操作桌面。
 
 ## 业务和图件核对
 
@@ -65,3 +65,5 @@ Release 中运行合成示例，或者为 `scripts/run-drillhole-workflow.mjs` �
 `node scripts/export-source.mjs <新的输出目录> [本机私有标记…]` 按软件文件清单导出源码。它拒绝覆盖已有目录，排除依赖、配置、业务资料、作业状态和本机验收日志，并在原工作目录中保存文件哈希回执。发布前仍应核对导出结果与 Git diff。
 
 `python scripts/audit-share-package.py <发布ZIP> <解压目录> [本机私有标记…]` 核对精确清单、ZIP CRC、文件哈希、内嵌插件和私有路径标记。Python 依赖库自带的 CSV 示例会随许可保留，它们不是用户业务数据。检查项通过不代表已在其他 Windows 或所有 ArcGIS 扩展上运行过。
+
+0.8 安装包还必须包含 `gp_values.py` 与 `section_path.py`。模型创建和检查不加载 ArcPy；重建后的包须用普通 Python 验证这两个模式，另用 Pro Python 运行实际 GP。窗口帧和输入只通过本包已有 UIA 客户端，不引入第二个服务。

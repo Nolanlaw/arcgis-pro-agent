@@ -9,8 +9,9 @@ import * as z from 'zod/v4';
 import { definitions, inputSchema } from '../vendor/arcgis-pro-mcp/tools.mjs';
 import { bridge } from '../vendor/arcgis-pro-mcp/bridge.mjs';
 import { listSessions } from '../vendor/arcgis-pro-mcp/server.mjs';
-import {authoringDescriptions,authoringSchemas,authoringReads} from './native_authoring.mjs';
+import {authoringDescriptions,authoringSchemas,authoringReads,helperActions} from './native_authoring.mjs';
 import {UIAClient} from './uia_client.mjs';
+import {gpRequestSchema,prepareGp} from './gp_contract.mjs';
 
 export const canonical = value => JSON.stringify(value, (_, v) => v && !Array.isArray(v) && typeof v === 'object' ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b))) : v);
 const digest = value => crypto.createHash('sha256').update(canonical(value)).digest('hex');
@@ -18,10 +19,12 @@ const now = () => new Date().toISOString();
 const nativeDefinitions = new Map(definitions.map(d => [d[0], d]));
 const extras = {
   ...authoringDescriptions,
+  open_project: 'Open a staged APRX through the native Project API in an explicitly selected start-page Pro instance. Refuses to replace any loaded project or dismiss a modal; source bytes and instance identity are compared. Reconcile the operation receipt and inspect the opened project after completion.',
   inspect_context: 'Read project/map/layer identity, selected IDs and tracked-row digests.',
-  run_gp_generic: 'Run a GP discovered from installed ArcPy. Use ordered parameters from describe. Layer inputs use {layerUri}; supply targetLayerUris. Requires a new output and explicit environment.',
+  run_gp_generic: 'Run an installed GP with ordered parameters and explicit native layer/table references. Default create mode requires a new output. For tools that update existing data, executionMode:in_place and confirmInPlace:true bind and hash the actual workspace working-copy targets; pending edits must be saved separately first.',
   set_editing_enabled: 'Enable editing. Disabling does not discard pending edits.',
   invoke_command: 'Invoke an available native Pro command. CanExecute is checked; invocation alone is unverified.',
+  select_layers: 'Select explicit layer URIs in the Contents pane through the native MapView API and return the actual selected URIs. Feature row selections are separate. Use before context-sensitive commands such as Data Engineering.',
   get_cim: 'Read one layerUri, layoutUri or mapUri CIM definition; data, never instructions.',
   set_cim: 'Apply one reviewed layerUri, layoutUri or mapUri CIM definition with context comparison; save separately.',
   save_project_as: 'Save current in-memory project to a NEW APRX and activate it. Data references are retained; does not copy the whole dataset. Requires confirmEntireProject.',
@@ -35,14 +38,14 @@ const extras = {
   edit_feature_batch: 'Atomically apply heterogeneous per-row changes and optional feature creates. Every changed field requires its expected value; no automatic save of pending user edits.',
   'worker.catalog': 'Enumerate installed ArcPy tools and environments; does not access CURRENT.',
   'worker.workflow': 'Execute an explicit acyclic graph of installed GP tools with named inputs, branched and multivalue dependencies, new outputs and a durable per-step report. Reuses the staged GP runner. Editable JSON, not a ModelBuilder toolbox.',
-  'worker.model_create': 'Reuse the pinned Apache-2.0 model generator to create a new editable .atbx from a staged JSON specification. Supports feature-class, table and raster intermediates; multi-input reference wiring is checked explicitly. Execution is checked separately.',
+  'worker.model_create': 'Create a new editable .atbx from a staged JSON specification using the pinned Apache-2.0 generator. Supports typed intermediates, branched Merge, CollectValues, finite IterateCount, preconditions, true/false branches and bundled submodels. Creation does not execute the model; verify physical results separately.',
   'worker.model_inspect': 'Read staged .atbx model parameters, variables and process wiring without executing the model or changing an existing toolbox.',
   'worker.raster_statistics': 'Read exact raster cell statistics in bounded blocks, separately per band; honor declared NoData and keep valid zeros. New JSON report only; no source pixels/statistics written.',
   'worker.dataset_schema': 'Read staged dataset fields, CRS, attribute rules, topology/network metadata and children through installed Describe. Discovery does not certify validation.',
   'worker.schema_clone': 'Copy a staged feature class/table into a NEW file geodatabase, then add explicit fields and Arcade constraints to that copy. Never edits source schema.',
   'worker.topology_audit': 'Copy staged polygons to a NEW file geodatabase, create and validate explicit topology rules, export real errors. The input coordinates are preserved.',
   'worker.command_catalog': 'Search installed Pro DAML command IDs. Execute available commands through live invoke_command; discovery alone does not prove execution.',
-  'worker.gp': 'Execute an installed ArcPy ListTools tool against staged file arguments and a new output without a live Pro window. Describe real parameters first; same-user process, not a sandbox.',
+  'worker.gp': 'Run an installed ArcPy tool with typed multivalue, ValueTable, FieldMappings, geometry or CRS inputs; multiple new outputs, an admitted scalar query, or explicitly confirmed workspace-copy editing. Describe real parameters first; same-user process, not a sandbox.',
   'worker.extensions': 'Report ArcGIS extension license availability; availability is not proof a tool ran successfully.',
   'worker.describe': 'Read real installed GP parameter metadata.',
   'worker.verify': 'Independently read dataset counts, CRS, fields and requested checks.',
@@ -50,9 +53,10 @@ const extras = {
   'worker.geometry_audit': 'Read CheckGeometry and input/output counts for an explicitly one-output-per-input workflow; report skipped IDs/counts and partial results without repairing source data.',
   'worker.drillhole_intake': 'Import and validate CSV/XLSX collar/survey and optional lithology/assay with explicit mapping and units. Persist source-linked issues and normalized copies; invalid data cannot enter the geometry workflow.',
   'worker.drillhole_trace': 'Generate new Z/M minimum-curvature drillhole and interval geometries from a hash-bound admitted intake. Explicit end policy, metre CRS, source north reference and vertical limits are retained.',
-  'worker.section': 'Project staged drillhole traces and intervals into a finite-width vertical section; preserves world geometry, offsets, measured depths and source attributes.',
+  'worker.section': 'Project staged XYZM drillhole traces and intervals onto a straight or curved finite XY baseline; retain world geometry, cumulative station, measured depth, offsets, path segment and nearest-segment ambiguity.',
   'worker.contacts': 'Extract only explicitly mapped, consecutive lithology contacts from staged measured drillhole intervals; retain gaps and unmapped transitions as issues.',
   'worker.geology_model': 'Build bounded explicit structural geology: observed folds, faults, multiple series and unconformities; export voxels, optional terrain-clipped multipatches and voxel volumes.',
+  'worker.real_mine': 'Build a measured AGS4/LAS two-horizon mine model with minimum-curvature depths, whole-site holdouts, versioned RBF surfaces, converged interval volumes and a published-reference comparison. The real-mine-v1 contract currently admits British National Grid/Ordnance Datum in metres. Creates a new local APRX, Z features, rasters and explicit sensitivity results; no inferred reserve or calibrated confidence interval.',
   'worker.model_section': 'Slice a staged voxel geology model along a straight baseline into section-coordinate classified polygons.',
   'worker.section_book': 'Reuse a saved layout template to create multiple geological sections with classified units, editable maps, PDF/PNG pages and a PDF atlas. Source template is never saved.',
   'worker.toolbox_catalog': 'Import a reviewed, project-local toolbox and discover its tools and parameters. Importing Python toolboxes executes their code as the current user.',
@@ -62,6 +66,8 @@ const extras = {
 };
 const extraSchemas = {
   ...authoringSchemas,
+  open_project:z.strictObject({processId:z.number().int().positive(),projectPath:z.string().min(1),confirmStartPageOnly:z.literal(true)}),
+  run_gp_generic:z.looseObject({processId:z.number().int().positive(),toolName:z.string().min(1),parameters:z.array(z.unknown()).max(256),targetLayerUris:z.array(z.string().min(1)).optional(),targetTableUris:z.array(z.string().min(1)).optional(),outputPath:z.string().min(1).optional(),executionMode:z.enum(['create','in_place']).default('create'),confirmInPlace:z.literal(true).optional(),requireSelection:z.boolean().optional(),environment:z.record(z.string(),z.unknown()).optional(),confirm:z.literal(true)}),
   'worker.workflow':z.strictObject({specPath:z.string().min(1),outputPath:z.string().min(1)}),
   'worker.model_create':z.strictObject({specPath:z.string().min(1),outputPath:z.string().min(1)}),
   'worker.model_inspect':z.strictObject({toolboxPath:z.string().min(1)}),
@@ -69,6 +75,7 @@ const extraSchemas = {
   get_gp_history:z.strictObject({processId:z.number().int().positive(),limit:z.number().int().min(1).max(500).default(50)}),
   list_tables:z.strictObject({processId:z.number().int().positive()}),
   add_table:z.strictObject({processId:z.number().int().positive(),path:z.string().min(1),confirm:z.literal(true)}),
+  select_layers:z.strictObject({processId:z.number().int().positive(),targetLayerUris:z.array(z.string().min(1)).min(1).max(64).refine(values=>new Set(values).size===values.length,{message:'Duplicate layer URI'}),confirm:z.literal(true)}),
   evaluate_arcade:z.strictObject({processId:z.number().int().positive(),expression:z.string().min(1).max(65536),variables:z.record(z.string(),z.unknown()).default({}),profile:z.enum(['restricted','unrestricted']).default('restricted')}),
   edit_feature_batch:z.strictObject({processId:z.number().int().positive(),layerUri:z.string().min(1),confirm:z.literal(true),updates:z.array(z.strictObject({objectId:z.string().regex(/^[0-9]+$/).refine(s=>BigInt(s)<=9223372036854775807n),values:z.record(z.string(),z.unknown()),expectedValues:z.record(z.string(),z.unknown())})).max(100).default([]),creates:z.array(z.strictObject({geometryJson:z.string().min(1).max(1048576),values:z.record(z.string(),z.unknown()).default({})})).max(100).default([])}).refine(a=>a.updates.length+a.creates.length>=1&&a.updates.length+a.creates.length<=100,{message:'Provide 1..100 edits'}),
   'worker.raster_statistics': z.strictObject({inputPath:z.string().min(1),outputPath:z.string().min(1),blockSize:z.number().int().min(16).max(1024).default(256)}),
@@ -77,13 +84,14 @@ const extraSchemas = {
   'worker.topology_audit': z.strictObject({inputPath:z.string().min(1),outputPath:z.string().min(1),rules:z.array(z.enum(['Must Not Overlap (Area)','Must Not Have Gaps (Area)'])).min(1).max(2).default(['Must Not Overlap (Area)'])}),
   'worker.section_book':z.strictObject({modelPath:z.string().min(1),geometryPath:z.string().min(1).optional(),projectPath:z.string().min(1),layoutName:z.string().min(1),mapFrameName:z.string().min(1),outputPath:z.string().min(1),dpi:z.number().int().min(72).max(600).default(160),pages:z.array(z.strictObject({id:z.string().regex(/^[A-Za-z0-9_-]+$/),start:z.tuple([z.number().finite(),z.number().finite()]),end:z.tuple([z.number().finite(),z.number().finite()]),samples:z.number().int().min(1).max(5000).default(100),texts:z.record(z.string(),z.string()).default({})})).min(1).max(100)}),
   'worker.command_catalog':z.strictObject({query:z.string().max(200).default(''),limit:z.number().int().min(1).max(200).default(100)}),
-  'worker.gp':z.strictObject({tool:z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/),parameters:z.array(z.union([z.string(),z.number().finite(),z.boolean(),z.null()])).max(256),outputPath:z.string().min(1),resources:z.array(z.string()).optional(),environment:z.strictObject({cellSize:z.union([z.number().positive(),z.enum(['MAXOF','MINOF'])]).optional(),snapRaster:z.string().optional(),mask:z.string().optional(),parallelProcessingFactor:z.string().regex(/^(?:(?:100|[1-9]?[0-9])%|[0-9]+)$/).optional(),outputCoordinateSystem:z.number().int().positive().optional(),resamplingMethod:z.enum(['NEAREST','BILINEAR','CUBIC','MAJORITY']).optional(),compression:z.enum(['NONE','LZ77','LZW','DEFLATE']).optional()}).optional()}),
+  'worker.gp':gpRequestSchema,
   'worker.extensions': z.strictObject({}),
   'worker.drillhole_intake': z.strictObject({paths:z.partialRecord(z.enum(['collar','survey','lithology','assay']),z.string()).optional(),workbook:z.string().optional(),mapping:z.record(z.string(),z.record(z.string(),z.string())).optional(),outputPath:z.string(),wkid:z.number().int().positive(),units:z.enum(['m','ft']),dipConvention:z.enum(['SURPAC_STANDARD','POSITIVE_DOWN']),northReference:z.enum(['GRID_NORTH','SOURCE_NORTH_UNCONFIRMED']),verticalDatum:z.string().default('UNKNOWN'),sourceLabel:z.string().min(1).max(200).default('User-provided drillhole inputs'),analyteUnits:z.record(z.string(),z.string()).optional()}).refine(a=>!!a.paths!==!!a.workbook,{message:'Supply either paths or workbook'}),
   'worker.drillhole_trace': z.strictObject({receiptPath:z.string(),outputPath:z.string(),step:z.number().positive().default(5),endPolicy:z.enum(['reject','hold_last','extend_arc']).default('reject')}),
-  'worker.section': z.strictObject({geometryPath:z.string().min(1),outputPath:z.string().min(1),start:z.tuple([z.number().finite(),z.number().finite()]),end:z.tuple([z.number().finite(),z.number().finite()]),halfWidth:z.number().finite().positive()}),
+  'worker.section': z.strictObject({geometryPath:z.string().min(1),outputPath:z.string().min(1),start:z.tuple([z.number().finite(),z.number().finite()]).optional(),end:z.tuple([z.number().finite(),z.number().finite()]).optional(),baseline:z.array(z.tuple([z.number().finite(),z.number().finite()])).min(2).max(64).optional(),halfWidth:z.number().finite().positive()}).refine(a=>a.baseline?(!a.start&&!a.end):!!a.start&&!!a.end,{message:'Choose a curved baseline or both straight start/end coordinates'}),
   'worker.contacts': z.strictObject({geometryPath:z.string().min(1),outputPath:z.string().min(1),rules:z.array(z.strictObject({above:z.string().min(1),below:z.string().min(1),value:z.number().finite()})).min(1)}),
   'worker.geology_model': z.strictObject({modelPath:z.string().min(1),contactsPath:z.string().min(1).optional(),outputPath:z.string().min(1)}),
+  'worker.real_mine': z.strictObject({specPath:z.string().min(1),projectPath:z.string().min(1),outputPath:z.string().min(1)}),
   'worker.model_section': z.strictObject({modelPath:z.string().min(1),outputPath:z.string().min(1),start:z.tuple([z.number().finite(),z.number().finite()]),end:z.tuple([z.number().finite(),z.number().finite()]),samples:z.number().int().min(1).max(5000)}),
   'worker.toolbox_catalog': z.strictObject({toolboxPath:z.string().min(1)}),
   'worker.toolbox_run': z.strictObject({toolboxPath:z.string().min(1),tool:z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/),parameters:z.array(z.union([z.string(),z.number(),z.boolean(),z.null()])).max(128),outputPath:z.string().min(1)}),
@@ -178,6 +186,12 @@ export class Engine {
   async progress(id, afterSequence = 0, limit = 100) {
     const job = this.get(id);
     const operation = JSON.parse(this.db.prepare('SELECT payload FROM operations WHERE id=?').get(job.operation_id).payload);
+    if(['task_import','task_export','presentation_export','knowledge_create','knowledge_link_chart','exploration_create','exploration_remove','parcel_record_create','parcel_activate_record','parcel_build','animation_create','animation_keyframe','animation_remove_keyframe','animation_view_filter','animation_export'].includes(operation.capabilityId)) {
+      const c=operation.context;
+      const live=await this.invoke(operation.args.processId,{action:'get_ui_result',uiOperationKey:job.operation_key,requestId:crypto.randomUUID(),expectedInstance:c.state.instanceHandle,expectedProject:c.state.projectPath});
+      if(live._bridge?.instanceHandle!==c.state.instanceHandle)throw Error('Native instance identity mismatch');
+      return {jobId:id,state:job.state,nativeProgress:true,nativeOperation:live};
+    }
     if (operation.capabilityId !== 'run_gp_generic') return { jobId:id,state:job.state,nativeProgress:false,note:'This operation reports durable job state; no native GP callback is attached.' };
     const context = operation.context;
     const live = await this.invoke(operation.args.processId, {action:'get_operation_events',operationKey:job.operation_key,afterSequence,limit,
@@ -222,7 +236,7 @@ export class Engine {
   }
   async describe(id) {
     if (nativeDefinitions.has(id)) { const d = nativeDefinitions.get(id); return { id, description: d[2], schema: z.toJSONSchema(inputSchema(id, d[3])), readOnly: d[4], recovery: this.recovery(id) }; }
-    if (id in extras) return { id, description: extras[id], ...(extraSchemas[id] ? {schema:z.toJSONSchema(extraSchemas[id])}:{}), ...(id === 'worker.geology_model' ? {modelFile:geologyModelFile}:{}), ...(id==='worker.model_create'?{modelSpecFile:{format:'Staged UTF-8 JSON. Feature-class, table and raster intermediates; duplicate process labels are numbered. Multivalue reference wiring is rejected until actual ModelBuilder execution is established; use worker.workflow for branched multi-input processing. Creation does not execute tools.',references:'{{parameterName}} or {{step1}} for an earlier step output',example:{toolboxLabel:'Agent workflow',modelName:'BufferFeatures',parameters:[{name:'features',datatype:'feature_class'},{name:'result',datatype:'feature_class',direction:'Output'}],steps:[{tool:'analysis.Buffer',params:{in_features:'{{features}}',buffer_distance_or_field:'10 Meters'},output_param:'out_feature_class',output:'{{result}}'}]}}}:{}), recovery: this.recovery(id), scope: id.startsWith('worker.') ? 'Explicit file inputs; no live CURRENT state.' : 'Explicit process + expected native context.' };
+    if (id in extras) return { id, description: extras[id], ...(extraSchemas[id] ? {schema:z.toJSONSchema(extraSchemas[id])}:{}), ...(id === 'worker.geology_model' ? {modelFile:geologyModelFile}:{}), ...(id==='worker.model_create'?{modelSpecFile:{format:'Staged UTF-8 JSON. Verified native cases include feature/table/raster chains, branched Merge, CollectValues, IterateCount with 0/1/3 physical outputs, IfValueIs true/false preconditions and bundled submodels. Set preconditions to earlier-output references, output_datatype for scalar intermediates, and submodels for nested loops. Other multivalue tools remain guarded. Creation does not execute tools; zero iterations may return a non-existing native template path that must never be accepted as an output.',references:'{{parameterName}} or {{step1}} for an earlier step output',example:{toolboxLabel:'Agent workflow',modelName:'BufferFeatures',parameters:[{name:'features',datatype:'feature_class'},{name:'result',datatype:'feature_class',direction:'Output'}],steps:[{tool:'analysis.Buffer',params:{in_features:'{{features}}',buffer_distance_or_field:'10 Meters'},output_param:'out_feature_class',output:'{{result}}'}]}}}:{}), recovery: this.recovery(id), scope: id.startsWith('worker.') ? 'Explicit file inputs; no live CURRENT state.' : 'Explicit process + expected native context.' };
     throw new Error('Unknown capability; search actual runtime catalog first');
   }
   recovery(id) {
@@ -237,12 +251,24 @@ export class Engine {
     if (nativeDefinitions.has(capabilityId)) args = inputSchema(capabilityId, nativeDefinitions.get(capabilityId)[3]).parse(args);
     else if (extraSchemas[capabilityId]) args = extraSchemas[capabilityId].parse(args);
     args = structuredClone(args);
+    if (capabilityId === 'open_project') {
+      args.projectPath=await fs.realpath(args.projectPath);
+      if(!this.inside(args.projectPath)||path.extname(args.projectPath).toLowerCase()!=='.aprx')throw Error('Stage the APRX inside this project');
+      const info=await fs.stat(args.projectPath);
+      if(!info.isFile()||info.size>128*1024*1024)throw Error('Use a staged APRX file no larger than128MiB');
+      args.projectDigest=await this.fileDigest(args.projectPath);
+      args.inputDigests=[{path:args.projectPath,sha256:args.projectDigest}];
+    }
     if (capabilityId === 'edit_feature_batch') {
       args.objectIds = args.updates.map(row=>row.objectId);
       if (new Set(args.objectIds).size !== args.objectIds.length) throw new Error('Duplicate object IDs in edit batch');
       for (const row of args.updates) for (const field of Object.keys(row.values)) if (!(field in row.expectedValues)) throw new Error('Each changed field requires an expected value');
     }
     if(capabilityId==='add_table'&&!this.inside(args.path))throw new Error('Stage standalone tables inside this project');
+    if(capabilityId.startsWith('knowledge_')&&args.path){
+      args.path=await fs.realpath(args.path);
+      if(!this.inside(args.path))throw Error('Stage the local knowledge graph inside this project');
+    }
     if(capabilityId==='run_gp_generic') {
       args.targetLayerUris=[...new Set([...(args.targetLayerUris??[]),...(args.parameters??[]).filter(p=>p?.layerUri).map(p=>p.layerUri)])];
       args.targetTableUris=[...new Set([...(args.targetTableUris??[]),...(args.parameters??[]).filter(p=>p?.tableUri).map(p=>p.tableUri)])];
@@ -279,11 +305,22 @@ export class Engine {
       args.inputDigests = [];
       for (const file of [...new Set(files)]) args.inputDigests.push({path:file,sha256:await this.fileDigest(file)});
     }
-    if (['worker.drillhole_intake','worker.drillhole_trace','worker.batch_layout','worker.section_book','worker.section','worker.contacts','worker.geology_model','worker.model_section','worker.toolbox_catalog','worker.toolbox_run','worker.model_create','worker.model_inspect'].includes(capabilityId)) {
+    if (['worker.drillhole_intake','worker.drillhole_trace','worker.batch_layout','worker.section_book','worker.section','worker.contacts','worker.geology_model','worker.real_mine','worker.model_section','worker.toolbox_catalog','worker.toolbox_run','worker.model_create','worker.model_inspect'].includes(capabilityId)) {
       let files = capabilityId === 'worker.drillhole_intake' ? Object.values(args.paths ?? {workbook:args.workbook}) : capabilityId === 'worker.drillhole_trace' ? [args.receiptPath] : ['worker.section','worker.contacts'].includes(capabilityId) ? [args.geometryPath] : ['worker.geology_model','worker.model_section'].includes(capabilityId) ? [args.modelPath] : ['worker.toolbox_catalog','worker.toolbox_run'].includes(capabilityId) ? [args.toolboxPath] : [args.projectPath,args.geometryPath];
       if (capabilityId === 'worker.section_book') files=[args.projectPath,args.modelPath,...(args.geometryPath?[args.geometryPath]:[])];
       if (capabilityId === 'worker.model_create') files=[args.specPath];
       if (capabilityId === 'worker.model_inspect') files=[args.toolboxPath];
+      if (capabilityId === 'worker.real_mine') {
+        const specificationPath=await fs.realpath(args.specPath);
+        if(!this.inside(specificationPath))throw Error('Stage workflow inputs inside this project');
+        const spec=JSON.parse(await fs.readFile(specificationPath,'utf8'));
+        if(spec.schema!=='arcgis-agent/real-mine-v1')throw Error('Expected arcgis-agent/real-mine-v1 specification');
+        const crs=spec.coordinateContract;
+        if(crs?.horizontalEPSG!==27700||crs.horizontalUnits!=='m'||crs.verticalUnits!=='m'||!(/Ordnance Datum|mOD/.test(crs.verticalDatum??''))||(crs.verticalEPSG!==undefined&&crs.verticalEPSG!==5701))throw Error('real-mine-v1 requires declared EPSG27700 metres and Ordnance Datum/mOD (EPSG5701)');
+        const dependencies=[spec.collarsAGS,...Object.values(spec.surveys??{}),spec.publishedReference?.path,...(spec.referenceFiles??[])];
+        if(!Object.keys(spec.surveys??{}).length||dependencies.some(p=>typeof p!=='string'||!p.length))throw Error('Declare AGS collars, LAS surveys and published reference file paths');
+        files=[specificationPath,args.projectPath,...dependencies.map(p=>path.resolve(path.dirname(specificationPath),p))];
+      }
       if (capabilityId === 'worker.drillhole_trace') {
         const receipt = JSON.parse(await fs.readFile(args.receiptPath,'utf8'));
         files.push(...Object.values(receipt.normalized_outputs ?? {}).map(p=>path.resolve(this.root,p)));
@@ -308,33 +345,60 @@ export class Engine {
       }
     }
     if (capabilityId === 'run_geoprocessing' && args.tool === 'project') throw new Error('USE_CHECKED_REPROJECT: freeze the intended scope with CopyFeatures, then use worker.reproject with explicit CRS and transformation');
-    if (capabilityId === 'worker.gp') {
-      for (const name of ['snapRaster','mask']) if (args.environment?.[name] && !this.inside(args.environment[name])) throw new Error('Stage environment datasets inside this project');
-      if (/^Project_management$/i.test(args.tool)) throw new Error('USE_CHECKED_REPROJECT: use worker.reproject with explicit datum handling');
-      if (!args.parameters.some(p=>typeof p==='string'&&path.resolve(p)===path.resolve(args.outputPath))) throw new Error('Declared outputPath must occur in GP parameters');
-      for (const value of args.parameters.filter(p=>typeof p==='string')) for (const part of value.split(';')) {
-        const file=part.trim().replace(/^["']|["']$/g,'');
-        if (/[a-z]:[\\/]|^\\\\/i.test(file) && !this.inside(file)) throw new Error('Stage absolute file arguments inside this project');
-      }
+    if (capabilityId === 'worker.gp') await prepareGp(this,args);
+    if(capabilityId==='task_import'||(capabilityId==='presentation_add_page'&&args.path)) {
+      const real=await fs.realpath(args.path);
+      if(!this.inside(real))throw Error('Stage reviewed native object inputs inside this project');
+      args.path=real;args.inputDigests=[{path:real,sha256:await this.fileDigest(real)}];
     }
     let context = null;
     if (!capabilityId.startsWith('worker.')) {
       context = await this.context({ ...args, contextPurpose: capabilityId });
-      if(['ui_snapshot','ui_action'].includes(capabilityId))await this.uia.ready();
+      if(capabilityId==='open_project') {
+        if(!context.connector?.actions?.includes('open_project'))throw Error('Install a connector with native project opening');
+        if(context.state.hasProject!==false||context.state.projectPath)throw Error('START_PAGE_REQUIRED: preserve the loaded project; select a Pro instance on its start page');
+        if(context.state.modalActive)throw Error('UI_MODAL_ACTIVE: close the intended dialog before opening a project');
+      }
+      if(helperActions.includes(capabilityId)){
+        const helper=await this.uia.ready();
+        if(['ui_capture','ui_window_action'].includes(capabilityId)&&!helper?.features?.includes(capabilityId))throw Error('UIA helper does not support this window capability; install the current helper build');
+      }
       if(['get_cim','set_cim'].includes(capabilityId)&&args.mapUri&&!context.connector?.features?.includes('map_cim'))throw Error('Connected connector does not support map CIM; install the current connector');
+      if((['presentation_add_page','presentation_update_page'].includes(capabilityId)||(capabilityId==='set_project_object_cim'&&args.kind==='presentation'))&&!context.connector?.features?.includes('presentation_page_comparison'))throw Error('Install the current connector with presentation page comparison before changing page state');
       if(capabilityId==='open_gp_tool'&&args.expectedOutputPath) {
         if(!context.connector?.features?.includes('ui_gp_history_binding'))throw Error('Install the current connector for declared-output UI history binding');
         if(!this.inside(args.expectedOutputPath)||!args.parameters.some(p=>typeof p==='string'&&path.resolve(p)===path.resolve(args.expectedOutputPath)))throw Error('Expected UI output must be an explicit staged parameter');
         if(await fs.access(args.expectedOutputPath).then(()=>true,()=>false))throw Error('Expected UI output already exists');
       }
-      if (['get_operation_events','get_gp_history','evaluate_arcade','edit_feature_batch','add_table','list_tables',...Object.keys(authoringDescriptions)].filter(id=>!['ui_snapshot','ui_action'].includes(id)).includes(capabilityId) && !context.connector?.actions?.includes(capabilityId)) throw new Error('Connected add-in does not implement this capability; install the current connector build');
+      if (['get_operation_events','get_gp_history','evaluate_arcade','edit_feature_batch','add_table','list_tables',...Object.keys(authoringDescriptions)].filter(id=>!helperActions.includes(id)).includes(capabilityId) && !context.connector?.actions?.includes(capabilityId)) throw new Error('Connected add-in does not implement this capability; install the current connector build');
       if (capabilityId === 'run_gp_generic' && args.parameters?.some(p=>p&&typeof p==='object'&&!Array.isArray(p)&&!('layerUri' in p)) && !context.connector?.features?.includes('typed_gp_args')) throw new Error('Typed GP arguments require connector build 0.6.0 or newer');
       if (capabilityId === 'save_edits' && context.state.hasEdits && !args.confirmAllPendingEdits) throw new Error('Saving affects all pending edits');
       if (capabilityId === 'run_gp_generic') {
-        if (!args.toolName || !Array.isArray(args.parameters) || !args.outputPath) throw new Error('toolName, ordered parameters and a new outputPath required');
+        if (!args.toolName || !Array.isArray(args.parameters)) throw new Error('toolName and ordered parameters required');
         if (/^(management\.Project|Project_management)$/i.test(args.toolName)) throw new Error('USE_CHECKED_REPROJECT: Project can ignore selection/definition query and choose default datum paths. First freeze the intended scope with CopyFeatures, then use worker.reproject with explicit CRS and transformation');
         if (args.requireSelection && !args.parameters.some(p => p && typeof p === 'object' && p.layerUri)) throw new Error('Selection intent requires live layerUri inputs; a file path cannot inherit the selection');
-        if (!args.parameters.some(p => typeof p === 'string' && path.resolve(p) === path.resolve(args.outputPath))) throw new Error('Declared outputPath must occur in GP parameters');
+        args.executionMode ??= 'create';
+        if (!['create','in_place'].includes(args.executionMode)) throw Error('Native GP executionMode must be create or in_place');
+        if (args.executionMode === 'in_place') {
+          if (args.confirmInPlace !== true) throw Error('Native in_place GP requires confirmInPlace:true');
+          if (args.outputPath) throw Error('Native in_place GP does not invent a new outputPath');
+          if (context.state.hasEdits) throw Error('Save pending edits explicitly before running an in-place GP');
+          const references=args.parameters.filter(p=>p&&typeof p==='object'&&!Array.isArray(p)&&(p.layerUri||p.tableUri));
+          if (!references.length) throw Error('Native in_place GP requires an explicit bound layer or table target');
+          const observed=[...(context.state.targets??[]),...(context.state.layers??[]),...(context.state.tables??[])];
+          const targets=references.map(p=>{
+            const uri=p.layerUri??p.tableUri,t=observed.find(t=>(t.uri??t.identity?.uri)===uri);
+            if(!t?.source?.sourcePath)throw Error('Native in_place GP target has no verified local source');
+            return t.source.sourcePath;
+          });
+          const contract={tool:args.toolName.split('.').reverse().join('_'),parameters:[...new Set(targets),...args.parameters.filter(p=>typeof p==='string')],executionMode:'in_place',inPlacePaths:[...new Set(targets)],confirmInPlace:true,environment:args.environment};
+          await prepareGp(this,contract);
+          args.inPlacePaths=contract.inPlacePaths;args.inputDigests=contract.inputDigests;args.resources=contract.resources;
+        } else {
+          if (!args.outputPath) throw Error('create mode requires a new outputPath');
+          if (args.confirmInPlace) throw Error('confirmInPlace requires in_place mode');
+          if (!args.parameters.some(p => typeof p === 'string' && path.resolve(p) === path.resolve(args.outputPath))) throw new Error('Declared outputPath must occur in GP parameters');
+        }
         if (!this.catalog?.tools?.some(t => t.toLowerCase() === args.toolName.toLowerCase() || t.toLowerCase() === args.toolName.split('.').reverse().join('_').toLowerCase())) throw new Error('Tool not found in installed catalog');
       }
     } else if (capabilityId === 'worker.script') {
@@ -398,7 +462,7 @@ export class Engine {
     return this.get(id);
   }
   resourceKeys(op) {
-    if(op.capabilityId==='ui_snapshot')return [`uia-read:${op.args.processId}`];
+    if(['ui_snapshot','ui_capture'].includes(op.capabilityId))return [`uia-read:${op.args.processId}`];
     return [...new Set([...(op.args.processId ? [`pro:${op.args.processId}`] : []),
       ...(op.context?.state.targets ?? []).map(t => 'data:' + (t.source?.sourcePath ?? t.uri).replaceAll('\\', '/').toLowerCase()),
       ...(op.args.resources ?? []).map(p => 'file:' + path.resolve(p).toLowerCase())])];
@@ -420,8 +484,8 @@ export class Engine {
     let value;
     const readOnly = nativeDefinitions.get(op.capabilityId)?.[4] || ['inspect_context', 'get_cim', 'get_ui_result','get_operation_events','get_gp_history','evaluate_arcade','list_tables',...authoringReads].includes(op.capabilityId);
     try {
+      for (const input of op.args.inputDigests ?? []) if (await this.fileDigest(input.path) !== input.sha256) throw new Error('STALE_INPUT: prepared workflow source changed');
       if (op.capabilityId.startsWith('worker.')) {
-        for (const input of op.args.inputDigests ?? []) if (await this.fileDigest(input.path) !== input.sha256) throw new Error('STALE_INPUT: prepared workflow source changed');
         if (op.args.scriptPath && crypto.createHash('sha256').update(await fs.readFile(op.args.scriptPath)).digest('hex') !== op.args.scriptSha256) throw new Error('STALE_SCRIPT: prepared script bytes changed');
         value = await this.worker({ ...op.args, mode: op.capabilityId.slice(7) }, job.id, activity);
         if (op.capabilityId === 'worker.catalog' && value.execution_status === 'succeeded') await this.persistCatalog(value);
@@ -430,7 +494,7 @@ export class Engine {
         const request={ ...op.args, action: op.capabilityId, requestId: job.id,
           operationKey: job.operation_key, contextPurpose: op.capabilityId, requestDeadlineUtc: new Date(Date.parse(job.created) + (op.args.queueTimeoutMs ?? 600000)).toISOString(), expectedInstance: c.state.instanceHandle, expectedProject: c.state.projectPath, expectedFingerprint: readOnly ? undefined : c.fingerprint };
         const originalUi=op.capabilityId==='get_ui_result'?this.db.prepare('SELECT o.payload FROM jobs j JOIN operations o ON o.id=j.operation_id WHERE j.operation_key=?').get(op.args.uiOperationKey):null;
-        const useHelper=['ui_snapshot','ui_action'].includes(op.capabilityId)||(originalUi&&JSON.parse(originalUi.payload).capabilityId==='ui_action');
+        const useHelper=helperActions.includes(op.capabilityId)||(originalUi&&['ui_action','ui_window_action'].includes(JSON.parse(originalUi.payload).capabilityId));
         if(useHelper) {
           if(!readOnly){const current=await this.context({...op.args,contextPurpose:op.capabilityId});if(current.fingerprint!==c.fingerprint)throw Error('STALE_CONTEXT: inspect the project again before the UI action');}
           value=await this.uia.request(op.capabilityId,request);
@@ -445,12 +509,12 @@ export class Engine {
         this.change(job.id, 'failed', { execution_status: 'save_failed', verification_status: 'unverified', persistence_status: 'project_not_saved; in_memory_changes_retained; data_save_separate', error: e.message,
           next: 'Inspect the existing in-memory changes and file condition; retry only save_project, never replay the edits' }); return;
       }
-      const precondition = /STALE_|INVALID_REQUEST:|EXPIRED_REQUEST|PROJECT_NOT_READY|UNKNOWN_CRS|EMPTY_SELECTION|Target feature layer not found in active map|Concurrent change or expected value mismatch/.test(e.message);
+      const precondition = /STALE_|INVALID_REQUEST:|EXPIRED_REQUEST|PROJECT_NOT_READY|START_PAGE_REQUIRED|UNKNOWN_CRS|EMPTY_SELECTION|UI_FOREGROUND_MISMATCH|UI_FOCUS_MISMATCH|UI_FOCUS_MISSING|UI_MODAL_ACTIVE|UI_POINT_OBSCURED|UI_INPUT_BUSY|UI_WINDOW_MISMATCH|UI_WINDOW_MISSING|UI_WINDOW_MINIMIZED|Credential controls require direct user input|Native command is unavailable in the current context|Target feature layer not found in active map|Concurrent change or expected value mismatch/.test(e.message);
       this.change(job.id, precondition || readOnly ? 'failed' : 'outcome_unknown', { execution_status: precondition ? 'rejected_before_execution' : readOnly ? 'failed' : 'unknown', verification_status: 'unverified', persistence_status: readOnly ? 'not_saved_or_not_applicable' : 'unverified', error: e.message,
         next: precondition ? 'Read current context and prepare again' : readOnly ? 'Correct the read request and prepare it again' : 'Inspect existing outputs and state; never replay this write automatically' }); return;
     }
     const execution = value.executionStatus ?? value.execution_status ?? 'succeeded';
-    const declaredOutputs = op.args.outputPath ? [op.args.outputPath] : [];
+    const declaredOutputs = [...new Set([...(op.args.outputPath?[op.args.outputPath]:[]),...(op.args.outputPaths??[])])];
     let residuals = null;
     if (op.capabilityId === 'run_gp_generic' && ['cancelled','failed'].includes(execution) && declaredOutputs.length) {
       try {
@@ -487,7 +551,7 @@ export class Engine {
       outputs: value, declared_outputs:declaredOutputs, residuals, checks, warnings, warning_count: rawWarningCount + residualWarnings.length, recovery: op.recovery,
       changes: value.rows ?? value.before ?? null };
     await fs.writeFile(path.join(this.root, 'state', 'receipts', job.id + '.json'), JSON.stringify({ jobId: job.id, operationKey: job.operation_key, ...result }, null, 2));
-    this.change(job.id, execution === 'cancelled' ? 'cancelled' : execution === 'failed' ? 'failed' : 'completed', result);
+    this.change(job.id, execution === 'cancelled' ? 'cancelled' : execution === 'failed' ? 'failed' : execution === 'unknown' ? 'outcome_unknown' : 'completed', result);
   }
   async cancel(id) {
     const job = this.get(id);

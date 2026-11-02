@@ -11,7 +11,7 @@ using ProConnector;
 // lives outside Pro so a blocked provider cannot hold the SDK write semaphore.
 Console.InputEncoding=new UTF8Encoding(false);Console.OutputEncoding=new UTF8Encoding(false);
 if(args.Length==1&&args[0]=="--probe") {
-    Console.WriteLine(JsonSerializer.Serialize(new{status="ready",version="0.7.0",
+    Console.WriteLine(JsonSerializer.Serialize(new{status="ready",version="0.8.0",features=new[]{"ui_capture","ui_window_action"},
         framework=System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,
         architecture=System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString()}));
     return;
@@ -36,6 +36,8 @@ async Task Handle(string line) {
         object result=action switch {
             "ui_snapshot"=>await UiControls.ReadAsync(request),
             "ui_action"=>await UiControls.ActAsync(request),
+            "ui_capture"=>await WindowInteractions.CaptureAsync(request),
+            "ui_window_action"=>await WindowInteractions.ActAsync(request),
             "get_ui_result"=>ProTools.UiResults.TryGetValue(ProTools.S(request,"uiOperationKey"),out var state)?state:new{state="not_found"},
             _=>throw new ArgumentException("Unsupported UIA helper action")};
         var value=JsonNode.Parse(JsonSerializer.Serialize(result))!.AsObject();

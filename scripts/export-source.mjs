@@ -11,6 +11,9 @@ try { await fs.lstat(output); throw Error('Choose a new output directory; existi
 catch(error){if(error.code!=='ENOENT')throw error;}
 const files=new Set(['LICENSE','package.json','package-lock.json','README.md','BUILD.md','VALIDATION.md','AGENT_GUIDE.md','THIRD_PARTY_NOTICES.md']);
 files.add('docs/mcp-config.example.toml');
+files.add('docs/COVERAGE.md');
+files.add('docs/coverage-current.json');
+files.add('docs/coverage-0.8.0.json');
 files.add('CAPABILITIES.md');
 async function select(folder,pattern){
   for(const entry of await fs.readdir(path.join(root,folder),{withFileTypes:true})){
@@ -18,16 +21,27 @@ async function select(folder,pattern){
     if(entry.isFile()&&pattern.test(entry.name))files.add(folder+'/'+entry.name);
   }
 }
+async function selectTree(folder){
+ for(const entry of await fs.readdir(path.join(root,folder),{withFileTypes:true})){
+  if(entry.name==='__pycache__'||entry.name.endsWith('.pyc'))continue;
+  if(entry.name==='bin'&&['vendor/python-ags4-component','vendor/lasio-component'].includes(folder))continue;
+  if(entry.isSymbolicLink())throw Error('Source link refused: '+folder+'/'+entry.name);
+  if(entry.isDirectory())await selectTree(folder+'/'+entry.name);else files.add(folder+'/'+entry.name);
+ }
+}
 await select('src',/\.(mjs|py)$/);
-await select('src/uia-helper',/\.(cs|csproj)$/);
+await select('src/uia-helper',/\.(cs|csproj)$|^packages\.lock\.json$/);
 await select('src/drillhole_reuse',/\.py$/);
 await select('src/modelbuilder_reuse',/\.py$|^LICENSE$|^UPSTREAM\.json$/);
 await select('distribution',/\.(mjs|py|ps1|md)$/);
 await select('vendor/arcgis-pro-mcp',/^(LICENSE|server\.mjs|bridge\.mjs|tools\.mjs)$/);
 await select('vendor/arcgis-pro-mcp/addin',/\.(cs|csproj|daml)$/);
+for(const component of ['python-ags4-component','lasio-component'])await selectTree('vendor/'+component);
+for(const component of ['wgcsharp','raster-deep-learning-component'])await selectTree('vendor/'+component);
 await select('patches',/\.(patch|json)$/);
 await select('examples/extensions',/\.(py|json|md)$/);
 await select('examples/skilled-user',/\.(py|json|md)$/);
+await select('examples/local-workflows',/\.(py|json|md)$/);
 await select('tests',/^(test_.*\.py|.*\.test\.mjs|verify_geology_business\.py|verify_section_pdfs\.py|verify_product_mutations\.py)$/);
 files.add('tests/fixtures/synthetic-toolbox.pyt');
 for(const name of ['prepare_tool_workflows.py','accept_agent_tools.mjs','verify_agent_tools.py'])files.add('tests/'+name);

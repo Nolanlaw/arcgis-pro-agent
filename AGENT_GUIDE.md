@@ -24,7 +24,9 @@
 | 读取或修改地图、图层、布局 CIM | `get_cim` / `set_cim`；三种 URI 只能选一种，支持比较后恢复 |
 | 分支、多输入及栅格工具链 | `worker.workflow`，用命名输入、步骤和输出，不自动重放已完成步骤 |
 | 有标准控件的面板与对话框 | `ui_snapshot` / `ui_action`，随后读 `get_ui_result` 和实际成果 |
-| 后台处理数据副本 | `worker.gp`，提供新输出路径 |
+| 后台创建、查询或修改工作副本 | `worker.gp` 的 `create`、`query`、`in_place` 模式 |
+| 原生点线面草图 | `begin_sketch` → `get_sketch` → `set_sketch`，`mode` 取 `replace` 或 `clear`，传回最新摘要 |
+| 非标准控件或画布 | `ui_capture` → `ui_window_action`，每次输入使用新窗口帧 |
 | 读取字段、属性规则、拓扑或网络元数据 | `worker.dataset_schema` |
 | 给副本添加字段和 Arcade 约束 | `worker.schema_clone`，输出新的 `.gdb` |
 | 查找多边形重叠、空隙 | `worker.topology_audit`，在副本中验证并导出错误 |
@@ -46,7 +48,7 @@ GP 进度、SDK 执行事件和持久化历史项分别记录。`historyId` 对�
 
 ## 模型与扩展的边界
 
-生成的 `.atbx` 是可编辑模型，不是伪装成模型的脚本。当前已验收要素类、表格和栅格中间数据；同名工具自动编号。多值引用连接在实测中跳过最终步骤，因此继续拒绝该模式。多分支、多输入处理使用已验收的 `worker.workflow`，其 JSON 配方可以编辑，但不是 ModelBuilder `.atbx`。
+生成的 `.atbx` 是可编辑原生模型。当前已验收要素类、表格、栅格、分支 Merge、CollectValues、有限 IterateCount、真假条件、预条件和打包子模型；同名工具自动编号。步骤通过 `preconditions` 引用先前结果，`submodels` 定义同一工具箱中的子模型。每个模型只放一个迭代器，嵌套循环使用子模型。零次循环时，Pro 可能返回并不存在的模板路径，必须用实际数据集数量判定结果。Intersect、Union 等其他多值模型编码仍受限制，后台 GP 和 `worker.workflow` 可直接执行对应算子。
 
 工具目录、许可查询和元数据发现都不等于业务验收。Data Interoperability、Arc Hydro 和其他独立产品需要使用者自己的安装与许可；本包不含这些产品。单位的插件加载策略也继续适用。
 
@@ -59,3 +61,15 @@ GP 进度、SDK 执行事件和持久化历史项分别记录。`historyId` 对�
 `open_gp_tool` 可声明新的 `expectedOutputPath`，且必须与参数中的输出路径相同。完成回调丢失时，可从本次打开以后新增且匹配该输出的工程 GP 历史恢复状态。`resultVerified=false` 仍要求读实际数据。不要依据面板显示数值、控件调用成功或目录存在宣布业务成功。
 
 UIA 客户端运行在独立 .NET 进程中；读取超时不会占住 SDK 写队列。它不能保证任意自绘画布或第三方控件都有可用 Pattern。
+
+## 后台参数与曲折剖面
+
+`worker.describe` 返回 `callIndex` 和 `resultIndex`：前者用于排列调用参数，后者用于读取返回值。派生输出不占调用参数位置。`worker.gp` 支持原始标量、嵌套多值列表，以及 `spatial_reference`、`value_table`、`field_mappings`、`geometry` 类型对象；精确字段以 `describe_capability` 为准。创建数据使用新 `outputPath` 或 `outputPaths`；标量查询使用 `query`；修改已有副本使用 `in_place`，列出全部 `inPlacePaths` 并明确确认。
+
+`worker.section` 可以传入 `baseline: [[x,y], ...]`，或继续使用 `start` 和 `end`。输出使用累计测线里程和原始高程，折点附近选择最近的有限线段，相等时取先出现的段并标记歧义；不复制同一实测区间、不向测斜范围外延伸。`model_section` 的体素剖面仍使用直线测线。
+
+窗口帧有效期为 30 秒，并绑定进程、工程、窗口位置和 DPI。键盘与文本输入还绑定捕获时的焦点控件及其值。界面变化后重新读取，输入结果未知时先查 `get_ui_result`；不要重发。窗口必须已经在前台，插件不会自动抢焦点。
+
+新打开工程后，先显式 `activate_map`，再开始草图。`begin_sketch` 之后重新 `get_sketch`，用最新的摘要提交 `set_sketch`。空草图的几何可能为 null；地图的精度、容差和完整参考可从 `get_cim(mapUri)` 的 `spatialReference` 读取，同一个 WKID 不能替代这些字段。
+
+126项业务的当前范围见 [功能覆盖](docs/COVERAGE.md)。

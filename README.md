@@ -4,6 +4,10 @@
 
 [下载安装包](https://github.com/Nolanlaw/arcgis-pro-agent/releases/latest) · [使用手册](distribution/README.md) · [构建与测试](BUILD.md)
 
+当前版本为 **0.9.1**，适用于 Windows x64 和已授权的 ArcGIS Pro 3.7。包含窗口交互修复、钻孔与地质业务配方、影像分类、SBAS/LOS 形变、无人机 DSM 和测深 BIS。实际运行范围见 [验证记录](VALIDATION.md) 和 [126 项检查清单](docs/coverage-current.json)。
+
+0.9.1 将数据库查询图层、PostGIS 空间 SQL 和 PRB 核心交换配方合入完整安装包，代表性验收为 **106/126**。用法见 [本机业务配方](examples/local-workflows/README.md)。原生插件与窗口客户端沿用已验收的 0.9.0 构建。
+
 [常用扩展示例](examples/extensions/README.md)提供 Data Reviewer、LocateXT、线性参考、Publisher 和 USGS GeMS 的可复用入口，使用同一个 MCP 连接。各项实际验收范围在示例说明中列明。
 
 ## 功能
@@ -12,13 +16,15 @@
 - 在执行中读取 GP 阶段、消息和进度，关联 Pro 中的真实历史记录。
 - 计算 Arcade 表达式，按每行不同数值进行一次事务批改。
 - 对输入副本检查拓扑、添加属性约束，分块读取栅格统计。
-- 生成可编辑的 ModelBuilder `.atbx` 模型，并通过已安装的 ArcPy 验证和执行。
+- 生成可编辑的 ModelBuilder `.atbx` 模型，连接分支、收集值、有限循环、条件和子模型，再通过 ArcPy 执行。
+- 向后台 GP 传入多值参数、ValueTable、FieldMappings、坐标系和几何，取得标量及多个输出。
+- 读写点、多点、线和面草图；操作前核对当前工具和草图内容。
 - 新建地图、三维场景和布局，添加地图框、文字和图例，修改地图与布局 CIM。
 - 读回当前几何，执行修改、分割、重塑、合并和删除；临时捕捉设置可读回并恢复。
 - 执行带分支、多输入和栅格中间结果的 GP 工作流，保留每一步结果及失败现场。
-- 通过独立 UI Automation 客户端操作有标准控件的原生面板，读取实际任务状态。
+- 通过 UI Automation 操作原生面板；对没有标准控件的区域，可读取指定窗口图像并提交受检查的鼠标或键盘输入。
 - 导入 CSV 或多表 XLSX 钻孔数据，检查字段、孔号、测斜和区间。
-- 生成带 Z/M 的钻孔轨迹和区间几何，按布局模板批量导出 PDF、PNG 和图册。
+- 生成带 Z/M 的钻孔轨迹和区间几何，沿直线或曲折测线生成剖面，按布局模板批量导出 PDF、PNG 和图册。
 - 根据接触点、方向观测及明确的断层和地层关系，生成多套地层、不整合与褶皱模型。
 - 按地形裁切模型，导出体素、OBJ、multipatch、分类体积表，以及带刻度的剖面图册。
 - 发现本机 ArcPy 工具、Pro 命令和自定义工具箱；通过后台 GP、当前工程接口或审查过的 Python 完成处理。
@@ -27,7 +33,7 @@
 
 需要 Windows x64、已授权的 ArcGIS Pro 3.7（包含 ArcPy）和支持本地 stdio MCP 的 Agent。当前版本已使用 Codex 验证。
 
-1. 从 [v0.7.1](https://github.com/Nolanlaw/arcgis-pro-agent/releases/tag/v0.7.1) 下载 `ArcGIS-Pro-Agent-0.7.1-win-x64.zip`，完整解压到可写目录。当前仓库为私有仓库，需要先接受访问邀请并登录 GitHub。
+1. 从 [v0.9.1](https://github.com/Nolanlaw/arcgis-pro-agent/releases/tag/v0.9.1) 下载 `ArcGIS-Pro-Agent-0.9.1-win-x64.zip`，完整解压到可写目录。当前仓库为私有仓库，需要先接受访问邀请并登录 GitHub。
 2. 保存并关闭 ArcGIS Pro，双击解压目录中的 **安装.cmd**。
 3. 重新打开 Pro 和 Agent，双击 **诊断.cmd**。看到 `CONNECTED` 表示已发现兼容的 Pro 插件。
 4. 在 Agent 中先试着查看当前工程。

@@ -51,7 +51,12 @@ internal static partial class ProTools
         var pendingRelevant = purpose == null || purpose is "save_edits" or "save_project";
         var cameraRelevant = purpose == null || purpose is "set_camera" or "zoom_to" or "export_map";
         foreach (var uri in targetUris.Order()) {
-            var fl = layers.SingleOrDefault(l => l.URI == uri) as FeatureLayer ?? throw new ArgumentException("Target feature layer not found in active map");
+            var target = layers.SingleOrDefault(l => l.URI == uri) ?? throw new ArgumentException("Target layer not found in active map");
+            if(target is not FeatureLayer fl){
+                if(ids.Length>0||B(r,"snapshotAllRows"))throw new ArgumentException("INVALID_REQUEST: row snapshots require a feature layer");
+                targetData.Add(new{uri,source=SourceInfo(target),definitionDigest=Hash(target.GetDefinition().ToJson()),rowCoverage="non-feature layer identity and definition; no row snapshot"});
+                continue;
+            }
             using var table = fl.GetTable(); using var def = table.GetDefinition(); using var sel = fl.GetSelection();
             var selected = sel.GetObjectIDs().Order().ToArray(); var trackedIds = ids.Length > 0 ? ids : selected;
             if (B(r, "snapshotAllRows")) {
@@ -77,6 +82,7 @@ internal static partial class ProTools
         var state = new {
             software = "ArcGISPro", protocol = "arcgis-pro-agent/v1", instanceHandle = InstanceHandle, processId = Environment.ProcessId,
             contextPurpose = purpose ?? "inspection",
+            projectObjects = ProjectObjectTools.Actions.Contains(purpose??"") ? ProjectObjectTools.Snapshot() : null,
             projectPath = Project.Current.Path, hasEdits = pendingRelevant ? (bool?)Project.Current.HasEdits : null, editingEnabled = editingRelevant ? (bool?)Project.Current.IsEditingEnabled : null,
             map = map == null ? null : new { uri = map.URI, name = map.Name, type = map.MapType.ToString(), wkid = map.SpatialReference?.Wkid },
             camera = cameraRelevant && MapView.Active?.Camera is { } camera ? CameraInfo(camera) : null,
@@ -150,6 +156,11 @@ internal static partial class ProTools
                                 using var fc = fl.GetFeatureClass(); using var fd = fc.GetDefinition();
                                 if (fd.GetSpatialReference() is not { } sr || sr.Name is "Unknown" or "未知") throw new InvalidOperationException("UNKNOWN_CRS: identify the real CRS first");
                                 if (B(r, "requireSelection") && fl.SelectionCount == 0) throw new InvalidOperationException("EMPTY_SELECTION: full-layer fallback is forbidden");
+                            }
+                            if (layer is ParcelLayer or UtilityNetworkLayer) {
+                                if (B(r,"requireSelection")) throw new InvalidOperationException("EMPTY_SELECTION: dataset-layer path conversion cannot preserve a feature selection; bind explicit selected feature layers instead");
+                                var source=layer.GetPath()??throw new ArgumentException("INVALID_REQUEST: native dataset layer has no source path");
+                                return source.IsFile ? source.LocalPath : source.AbsoluteUri;
                             }
                             return layer;
                         }
