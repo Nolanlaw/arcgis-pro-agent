@@ -59,8 +59,9 @@ export class UIAClient {
     })();
     try{await this.starting;}finally{this.starting=null;}
   }
-  async request(action,args) {
+  async request(action,args,beforeDispatch) {
     await this.start();
+    beforeDispatch?.();
     const id=crypto.randomUUID(),child=this.child;
     return new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>{this.pending.delete(id);reject(Error(['ui_action','ui_window_action'].includes(action)?'UIA_OUTCOME_UNKNOWN: read get_ui_result and actual state; never replay automatically':'UIA_READ_TIMEOUT: the SDK channel remains separate; inspect helper and Pro state'));},this.timeoutMs);

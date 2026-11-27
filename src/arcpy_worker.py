@@ -11,12 +11,27 @@ import sys
 import traceback
 import tempfile
 
+
+def resolve_workspace_root(request_path):
+    configured = os.environ.get("ARCGIS_PRO_AGENT_WORKSPACE_ROOT", "")
+    if not configured.strip():
+        return request_path.parents[2]
+    try:
+        root = Path(configured).resolve(strict=True)
+        if not root.is_dir():
+            raise NotADirectoryError(root)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError("ARCGIS_PRO_AGENT_WORKSPACE_ROOT must resolve to an existing directory") from exc
+    return root
+
+
 sys.stdout.reconfigure(encoding="utf-8")
 request_path = Path(sys.argv[1]).resolve()
 request = json.loads(request_path.read_text(encoding="utf-8"))
 result_path = request_path.with_suffix(".result.json")
 result = {"execution_status": "failed", "verification_status": "unverified", "persistence_status": "unverified"}
 try:
+    workspace_root = resolve_workspace_root(request_path)
     # Each child owns its TEMP before ArcPy/native libraries initialize. Native
     # image tools may use fixed intermediate names even with an explicit output.
     worker_temp = request_path.parent / (request_path.stem + ".temp")
@@ -38,21 +53,21 @@ try:
     elif mode == 'workflow':
         from gp_workflow import run_workflow, WorkflowFailure
         try:
-            result.update(run_workflow(arcpy, request_path.parents[2], request))
+            result.update(run_workflow(arcpy, workspace_root, request))
         except WorkflowFailure as exc:
             result.update(outputs=[request['outputPath']], workflowReport=exc.report_path)
             raise
     elif mode in ('model_create', 'model_inspect'):
         from tool_models import create_staged_model, inspect_staged_model
-        result.update((create_staged_model if mode == 'model_create' else inspect_staged_model)(request_path.parents[2], request))
+        result.update((create_staged_model if mode == 'model_create' else inspect_staged_model)(workspace_root, request))
     elif mode in ('raster_statistics', 'dataset_schema', 'schema_clone', 'topology_audit'):
         from tool_workflows import raster_statistics, inspect_dataset, schema_clone, topology_audit
         handlers = {'raster_statistics': raster_statistics, 'dataset_schema': inspect_dataset,
                     'schema_clone': schema_clone, 'topology_audit': topology_audit}
-        result.update(handlers[mode](arcpy, request_path.parents[2], request))
+        result.update(handlers[mode](arcpy, workspace_root, request))
     elif mode in ('gp','command_catalog'):
         from runtime_tools import run_gp, command_catalog
-        result.update(run_gp(arcpy,request_path.parents[2],request) if mode=='gp' else command_catalog(arcpy,request.get('query',''),request.get('limit',100)))
+        result.update(run_gp(arcpy,workspace_root,request) if mode=='gp' else command_catalog(arcpy,request.get('query',''),request.get('limit',100)))
     elif mode == "extensions":
         codes = ("3D", "Aeronautical", "Airports", "ArcScan", "Bathymetry", "BusinessPrem", "DataReviewer", "DataInteroperability", "Defense", "Foundation", "GeoStats", "Indoors", "ImageAnalyst", "JTX", "LocationReferencing", "LocateXT", "Nautical", "Network", "Publisher", "Schematics", "SMPAsiaPacific", "SMPEurope", "SMPJapan", "SMPLatinAmerica", "SMPMiddleEastAfrica", "SMPNorthAmerica", "Spatial", "Tracking")
         result["extensions"] = []
@@ -80,9 +95,8 @@ try:
         result['parameterOrder'] = 'Build positional arguments by callIndex; derived outputs have no callable argument. Read result values by resultIndex.'
     elif mode in ("toolbox_catalog", "toolbox_run"):
         from drillholes import sha
-        root = request_path.parents[2]
         toolbox = Path(request["toolboxPath"]).resolve()
-        if not toolbox.is_relative_to(root) or toolbox.suffix.lower() not in ('.pyt', '.tbx', '.atbx'):
+        if not toolbox.is_relative_to(workspace_root) or toolbox.suffix.lower() not in ('.pyt', '.tbx', '.atbx'):
             raise ValueError('Toolbox must be a staged project-local file')
         if not request.get('inputDigests') or sha(toolbox) != request['inputDigests'][0]['sha256']:
             raise ValueError('SOURCE_DRIFT: reviewed toolbox changed')
@@ -99,16 +113,16 @@ try:
             result['tools'] = descriptions
             if toolbox.suffix.lower() == '.atbx':
                 from tool_models import inspect_staged_model
-                result['modelGraph'] = inspect_staged_model(root, request)
+                result['modelGraph'] = inspect_staged_model(workspace_root, request)
             result['note'] = 'Toolbox import can execute code as the current user; review toolbox and dependencies. Discovery is not an execution test.'
         else:
             name = request['tool']
             if name not in names:
                 raise ValueError('Tool was not present in the imported toolbox')
             output = Path(request['outputPath']).resolve()
-            if not output.is_relative_to(root) or output.exists() or arcpy.Exists(str(output)):
+            if not output.is_relative_to(workspace_root) or output.exists() or arcpy.Exists(str(output)):
                 raise ValueError('Toolbox output must be a new staged dataset')
-            scratch = root / 'workspace' / 'scratch' / request_path.stem
+            scratch = workspace_root / 'workspace' / 'scratch' / request_path.stem
             scratch.mkdir(parents=True, exist_ok=False)
             with arcpy.EnvManager(workspace=str(scratch), scratchWorkspace=str(scratch), overwriteOutput=False):
                 gp_result = getattr(module, name)(*request['parameters'])
@@ -126,30 +140,29 @@ try:
         for frozen in request.get("inputDigests", []):
             if sha(frozen["path"]) != frozen["sha256"]:
                 raise ValueError("SOURCE_DRIFT: prepared input changed before the worker read")
-        root = request_path.parents[2]
         if mode == "real_mine":
             from real_mine_native import build_native_mine
-            result.update(build_native_mine(arcpy, root, request))
+            result.update(build_native_mine(arcpy, workspace_root, request))
         elif mode == "section_book":
             from cartography import section_book
-            result.update(section_book(arcpy,root,request))
+            result.update(section_book(arcpy, workspace_root, request))
         elif mode == "contacts":
             from contacts import build_contacts
-            result.update(build_contacts(arcpy, root, request))
+            result.update(build_contacts(arcpy, workspace_root, request))
         elif mode == "model_section":
             from model_section import build_model_section
-            result.update(build_model_section(arcpy, root, request))
+            result.update(build_model_section(arcpy, workspace_root, request))
         elif mode == "geology_model":
             from geology import build_model
-            result.update(build_model(arcpy, root, request))
+            result.update(build_model(arcpy, workspace_root, request))
         elif mode == "section":
             from sections import build_section
-            result.update(build_section(arcpy, root, request))
+            result.update(build_section(arcpy, workspace_root, request))
         elif mode == "batch_layout":
             from cartography import batch_layout
-            result.update(batch_layout(arcpy, root, request))
+            result.update(batch_layout(arcpy, workspace_root, request))
         else:
-            result.update(intake_package(root, request) if mode == "drillhole_intake" else generate_geometry(arcpy, root, request))
+            result.update(intake_package(workspace_root, request) if mode == "drillhole_intake" else generate_geometry(arcpy, workspace_root, request))
     elif mode == "verify":
         checks = []
         for spec in request["checks"]:
@@ -180,7 +193,7 @@ try:
         result["persistence_status"] = "readback_verified" if checks and all(c["exists"] for c in checks) else "partial"
     elif mode == "script":
         script = Path(request["scriptPath"]).resolve()
-        if not script.is_relative_to(request_path.parents[2]):
+        if not script.is_relative_to(workspace_root):
             raise ValueError("Script must be inside this task project")
         # This is scope discipline, not a sandbox for Python code.
         namespace = runpy.run_path(str(script), init_globals={"TASK": request, "arcpy": arcpy})

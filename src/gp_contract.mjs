@@ -49,6 +49,14 @@ const pathKey = p => path.resolve(p).toLowerCase();
 const absolute = s => path.isAbsolute(s)||/^[a-z]:[\\/]|^\\\\/i.test(s);
 const constructors = new Set(['createfilegdb_management','createfolder_management','createfeatureclass_management','createtable_management','createfeaturedataset_management','createmobilegdb_management','createrasterdataset_management','createsqlitedatabase_management','createfileknowledgegraph_kg']);
 
+export function datasetContainerPath(value) {
+  const resolved = path.resolve(value);
+  const { root } = path.parse(resolved);
+  const parts = resolved.slice(root.length).split(path.sep);
+  const container = parts.findIndex(part => /\.(gdb|geodatabase)$/i.test(part));
+  return container < 0 ? resolved : path.join(root, ...parts.slice(0, container + 1));
+}
+
 // Validate future output ancestors too: a staged spelling must not follow a
 // junction into another project. GDB feature classes use their containing GDB.
 export async function prepareGp(engine, args) {
@@ -95,11 +103,11 @@ export async function prepareGp(engine, args) {
     if(stat.isDirectory())for(const name of (await fs.readdir(real)).sort()){if(!name.toLowerCase().endsWith('.lock'))await gather(path.join(real,name));}
     else files.add(real);
   };
-  for(let source of sources){
-    const parts=source.split(path.sep),gdb=parts.findIndex(p=>p.toLowerCase().endsWith('.gdb'));
-    if(gdb>=0){source=parts.slice(0,gdb+1).join(path.sep);resources.add(source);}
+  for(const input of sources){
+    const source=datasetContainerPath(input);
+    if(source!==input)resources.add(source);
     await gather(source);
-    if(gdb<0&&path.extname(source).toLowerCase()==='.shp')for(const ext of ['.shx','.dbf','.prj','.cpg']){
+    if(path.extname(source).toLowerCase()==='.shp')for(const ext of ['.shx','.dbf','.prj','.cpg']){
       try{await gather(source.slice(0,-4)+ext);}catch(e){if(e.code!=='ENOENT')throw e;}
     }
   }

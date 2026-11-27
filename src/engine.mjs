@@ -5,18 +5,30 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import * as z from 'zod/v4';
 import { definitions, inputSchema } from '../vendor/arcgis-pro-mcp/tools.mjs';
 import { bridge } from '../vendor/arcgis-pro-mcp/bridge.mjs';
 import { listSessions } from '../vendor/arcgis-pro-mcp/server.mjs';
 import {authoringDescriptions,authoringSchemas,authoringReads,helperActions} from './native_authoring.mjs';
 import {UIAClient} from './uia_client.mjs';
-import {gpRequestSchema,prepareGp} from './gp_contract.mjs';
+import {datasetContainerPath,gpRequestSchema,prepareGp} from './gp_contract.mjs';
 
 export const canonical = value => JSON.stringify(value, (_, v) => v && !Array.isArray(v) && typeof v === 'object' ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b))) : v);
 const digest = value => crypto.createHash('sha256').update(canonical(value)).digest('hex');
 const now = () => new Date().toISOString();
 const nativeDefinitions = new Map(definitions.map(d => [d[0], d]));
+const readActions = new Set([
+  'inspect_context', 'get_cim', 'get_ui_result', 'get_operation_events', 'get_gp_history', 'evaluate_arcade', 'list_tables', ...authoringReads,
+  'worker.catalog', 'worker.extensions', 'worker.describe', 'worker.verify', 'worker.dataset_schema',
+  'worker.command_catalog', 'worker.model_inspect', 'worker.toolbox_catalog',
+]);
+const isReadOnly = (id, args = {}) => nativeDefinitions.get(id)?.[4] === true || readActions.has(id) || (id === 'worker.gp' && args.executionMode === 'query');
+const notStarted = { execution_status: 'not_started', verification_status: 'not_applicable', persistence_status: 'no_side_effects' };
+const unknownOutcome = error => ({ execution_status: 'unknown', verification_status: 'unverified', persistence_status: 'unverified', error });
+const reconciliationResolutions = new Set(['confirmed_applied', 'confirmed_not_applied', 'manual_cleanup_completed']);
+class CancelledBeforeDispatch extends Error {}
 const extras = {
   ...authoringDescriptions,
   open_project: 'Open a staged APRX through the native Project API in an explicitly selected start-page Pro instance. Refuses to replace any loaded project or dismiss a modal; source bytes and instance identity are compared. Reconcile the operation receipt and inspect the opened project after completion.',
@@ -123,22 +135,79 @@ geologyModelFile.structuralFields={
 };
 
 export class Engine {
-  constructor(root, { invoke = bridge, sessions = listSessions, recover = true, uia } = {}) {
-    this.root = path.resolve(root); this.invoke = invoke; this.sessions = sessions;
-    this.uia=uia??new UIAClient(this.root);
-    this.active = new Map(); this.resources = new Set(); this.pumping = false;
+  constructor(root, options = {}) {
+    const { invoke = bridge, sessions = listSessions, recover = true, uia } = options;
+    this.installRoot = path.resolve(options.installRoot ?? root);
+    this.root = this.workspaceRoot = path.resolve(options.workspaceRoot ?? root);
+    this.stateDir = path.resolve(options.stateDir ?? path.join(path.resolve(root), 'state'));
+    this.configPath = path.resolve(this.installRoot, options.configPath ?? 'config.local.json');
+    this.invoke = invoke; this.sessions = sessions;
+    this.uia = uia ?? new UIAClient(this.installRoot);
+    this.active = new Map(); this.pumping = false;
+    fsSync.mkdirSync(this.stateDir, { recursive: true });
     this.restoreCatalog();
-    this.db = new DatabaseSync(path.join(this.root, 'state', 'jobs.sqlite'));
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+    this.db = new DatabaseSync(path.join(this.stateDir, 'jobs.sqlite'));
+    try {
+      this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;');
+      this.withTx(() => {
+        this.db.exec(`
       CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY, hash TEXT NOT NULL, payload TEXT NOT NULL, created TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, operation_key TEXT UNIQUE NOT NULL, hash TEXT NOT NULL, operation_id TEXT NOT NULL,
         state TEXT NOT NULL, result TEXT, created TEXT NOT NULL, updated TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS events(sequence INTEGER PRIMARY KEY, job_id TEXT NOT NULL, state TEXT NOT NULL, at TEXT NOT NULL, detail TEXT);`);
-    if (recover) this.db.exec("UPDATE jobs SET state='outcome_unknown' WHERE state IN ('running','cancel_requested')");
+      CREATE TABLE IF NOT EXISTS events(sequence INTEGER PRIMARY KEY, job_id TEXT NOT NULL, state TEXT NOT NULL, at TEXT NOT NULL, detail TEXT);
+      CREATE TABLE IF NOT EXISTS resource_locks(resource_key TEXT PRIMARY KEY, job_id TEXT NOT NULL, operation_key TEXT NOT NULL,
+        lock_state TEXT NOT NULL CHECK(lock_state IN ('active','quarantined')), acquired_at TEXT NOT NULL, updated_at TEXT NOT NULL, reason TEXT);
+      CREATE TABLE IF NOT EXISTS job_controls(job_id TEXT PRIMARY KEY, cancel_requested_at TEXT, cancel_dispatched_at TEXT,
+        cancel_dispatch_status TEXT, reconciled_at TEXT, reconciliation_status TEXT, reconciliation_note TEXT, receipt_status TEXT);`);
+        if (recover) this.recoverInterruptedJobs();
+      });
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
     setImmediate(() => this.pump());
   }
+  withTx(fn) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* Preserve the transaction's original error. */ }
+      throw error;
+    }
+  }
+  recoverInterruptedJobs() {
+    for (const job of this.db.prepare("SELECT id FROM jobs WHERE state IN ('running','cancel_requested') ORDER BY created,id").all()) {
+      this.change(job.id, 'outcome_unknown', unknownOutcome('Companion restarted before a terminal result was recorded; inspect the affected resources'));
+    }
+    this.restoreQuarantines();
+    this.db.exec(`DELETE FROM resource_locks WHERE lock_state='active' AND NOT EXISTS (
+      SELECT 1 FROM jobs WHERE jobs.id=resource_locks.job_id AND state IN ('running','cancel_requested'))`);
+  }
+  restoreQuarantines(releasedKeys) {
+    // A resource has one lock row. After reconciling its owner, transfer any
+    // overlap to the next unresolved job in the same transaction.
+    const pending = this.db.prepare(`SELECT j.*, o.payload FROM jobs j JOIN operations o ON o.id=j.operation_id
+      LEFT JOIN job_controls c ON c.job_id=j.id WHERE j.state='outcome_unknown' AND c.reconciled_at IS NULL ORDER BY j.created,j.id`).all();
+    for (const job of pending) {
+      const keys = this.writeResourceKeys(JSON.parse(job.payload)).filter(key => !releasedKeys || releasedKeys.has(key));
+      this.quarantineResources(job, keys, this.decode(job).result?.error ?? 'Unreconciled execution outcome');
+    }
+  }
+  quarantineResources(job, keys, reason) {
+    const lock = this.db.prepare(`INSERT INTO resource_locks VALUES(?,?,?,'quarantined',?,?,?)
+      ON CONFLICT(resource_key) DO UPDATE SET job_id=excluded.job_id, operation_key=excluded.operation_key,
+        lock_state='quarantined', updated_at=excluded.updated_at, reason=excluded.reason,
+        acquired_at=CASE WHEN resource_locks.job_id=excluded.job_id THEN resource_locks.acquired_at ELSE excluded.acquired_at END
+      WHERE resource_locks.lock_state='active' AND (resource_locks.job_id=excluded.job_id OR NOT EXISTS (
+        SELECT 1 FROM jobs WHERE jobs.id=resource_locks.job_id AND state IN ('running','cancel_requested')))`);
+    const time = now();
+    for (const key of keys) lock.run(key, job.id, job.operation_key, time, time, reason);
+  }
   catalogSource() {
-    const config = JSON.parse(fsSync.readFileSync(path.join(this.root, 'config.local.json'), 'utf8'));
+    const config = JSON.parse(fsSync.readFileSync(this.configPath, 'utf8'));
     if (typeof config.proPython !== 'string' || !path.isAbsolute(config.proPython)) throw new Error('Configured Pro Python path required');
     const python = fsSync.realpathSync(config.proPython);
     const locations = [python];
@@ -161,7 +230,7 @@ export class Engine {
   restoreCatalog() {
     this.catalog = null; this.catalogStatus = { state: 'missing', reason: 'Run worker.catalog to discover installed tools' };
     try {
-      const cached = JSON.parse(fsSync.readFileSync(path.join(this.root, 'state', 'catalog.json'), 'utf8'));
+      const cached = JSON.parse(fsSync.readFileSync(path.join(this.stateDir, 'catalog.json'), 'utf8'));
       if (cached.schemaVersion !== 1 || !Array.isArray(cached.value?.tools) || !cached.value.tools.every(t => typeof t === 'string')) throw new Error('Unsupported or malformed catalog cache');
       if (cached.source !== this.catalogSource()) { this.catalogStatus = { state: 'stale', reason: 'Pro interpreter or installed toolbox signature changed; refresh worker.catalog' }; return; }
       this.catalog = cached.value; this.catalogStatus = { state: 'loaded', discoveredAt: cached.discoveredAt };
@@ -171,7 +240,7 @@ export class Engine {
     this.catalog = value; this.catalogStatus = { state: 'live', discoveredAt: now() };
     try {
       const envelope = { schemaVersion: 1, source: this.catalogSource(), discoveredAt: this.catalogStatus.discoveredAt, value };
-      const target = path.join(this.root, 'state', 'catalog.json');
+      const target = path.join(this.stateDir, 'catalog.json');
       const temporary = `${target}.${crypto.randomUUID()}.tmp`;
       try { await fs.writeFile(temporary, JSON.stringify(envelope), { flag: 'wx' }); await fs.rename(temporary, target); }
       finally { await fs.unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
@@ -197,15 +266,21 @@ export class Engine {
     const live = await this.invoke(operation.args.processId, {action:'get_operation_events',operationKey:job.operation_key,afterSequence,limit,
       requestId:crypto.randomUUID(),expectedInstance:context.state.instanceHandle,expectedProject:context.state.projectPath});
     if (live._bridge?.instanceHandle !== context.state.instanceHandle) throw new Error('Native instance identity mismatch');
-    for (const event of live.events ?? []) {
-      const exists = this.db.prepare("SELECT 1 FROM events WHERE job_id=? AND state='progress' AND json_extract(detail,'$.sequence')=?").get(id,event.sequence);
-      if (!exists) this.db.prepare('INSERT INTO events(job_id,state,at,detail) VALUES(?,?,?,?)').run(id,'progress',now(),JSON.stringify(event));
-    }
+    if (live.events?.length) this.withTx(() => {
+      for (const event of live.events) {
+        const exists = this.db.prepare("SELECT 1 FROM events WHERE job_id=? AND state='progress' AND json_extract(detail,'$.sequence')=?").get(id,event.sequence);
+        if (!exists) this.recordEvent(id, 'progress', event);
+      }
+    });
     return {jobId:id,state:job.state,nativeProgress:true,...live};
   }
-  change(id, state, result = null) {
-    this.db.prepare('UPDATE jobs SET state=?, result=?, updated=? WHERE id=?').run(state, result === null ? null : JSON.stringify(result), now(), id);
-    this.db.prepare('INSERT INTO events(job_id,state,at,detail) VALUES(?,?,?,?)').run(id, state, now(), result === null ? null : JSON.stringify(result));
+  recordEvent(id, state, detail = null, time = now()) {
+    this.db.prepare('INSERT INTO events(job_id,state,at,detail) VALUES(?,?,?,?)').run(id, state, time, detail === null ? null : JSON.stringify(detail));
+  }
+  // Called only inside the transaction that also updates controls and locks.
+  change(id, state, result = null, time = now()) {
+    this.db.prepare('UPDATE jobs SET state=?, result=?, updated=? WHERE id=?').run(state, result === null ? null : JSON.stringify(result), time, id);
+    this.recordEvent(id, state, result, time);
     return this.get(id);
   }
   async discover() {
@@ -245,7 +320,7 @@ export class Engine {
       id.includes('gp') || id.startsWith('worker.') || id.startsWith('export') ? 'staged_output; inspect and retain or remove task-owned outputs' :
       ['update_attributes', 'create_feature'].includes(id) ? 'named EditOperation; no global Undo after interleaved human edits; use compared compensation' : 'operation-specific; no blanket Undo';
   }
-  async prepare({ capabilityId, arguments: args = {}, checks = [], authorizationScope }) {
+  async prepare({ capabilityId, arguments: args = {}, checks = [], authorizationScope }, { observedContext = null } = {}) {
     if (typeof authorizationScope !== 'string' || !authorizationScope.trim()) throw new Error('Current task authorization scope required');
     if (!(capabilityId in extras) && !nativeDefinitions.has(capabilityId)) throw new Error('Unknown capability');
     if (nativeDefinitions.has(capabilityId)) args = inputSchema(capabilityId, nativeDefinitions.get(capabilityId)[3]).parse(args);
@@ -353,7 +428,7 @@ export class Engine {
     }
     let context = null;
     if (!capabilityId.startsWith('worker.')) {
-      context = await this.context({ ...args, contextPurpose: capabilityId });
+      context = observedContext ?? await this.context({ ...args, contextPurpose: capabilityId });
       if(capabilityId==='open_project') {
         if(!context.connector?.actions?.includes('open_project'))throw Error('Install a connector with native project opening');
         if(context.state.hasProject!==false||context.state.projectPath)throw Error('START_PAGE_REQUIRED: preserve the loaded project; select a Pro instance on its start page');
@@ -431,63 +506,170 @@ export class Engine {
     else if (op.capabilityId === 'set_camera') { capabilityId = op.capabilityId; delete args.layerUri; Object.assign(args, Object.fromEntries(Object.entries(output.before).filter(([k,v]) => v !== null && ['x','y','z','heading','pitch','roll','scale'].includes(k)))); }
     else if (op.capabilityId === 'set_cim') { capabilityId = 'set_cim'; args.cimJson = output.beforeCimJson; args.confirm = true; for(const key of ['layoutUri','mapUri'])if(op.args[key]){delete args.layerUri;args[key]=op.args[key];} }
     else throw new Error('No automatic restore for this operation; use its recorded operation-specific recovery strategy');
-    // Compare the current affected value against this operation's actual after-value.
-    const current = await this.context(op.args);
+    // Use the same context purpose as the eventual guarded mutation.
+    const contextArgs = { ...args, contextPurpose: capabilityId };
+    const current = await this.context(contextArgs);
     if (current.state.instanceHandle !== op.context.state.instanceHandle || path.resolve(current.state.projectPath) !== path.resolve(op.context.state.projectPath)) throw new Error('Restore instance/project changed');
     if (current.state.map?.uri !== op.context.state.map?.uri) throw new Error('Restore target map is no longer active; reactivate the original map and inspect it');
+    if (typeof current.fingerprint !== 'string' || !current.fingerprint) throw new Error('Restore requires a native context fingerprint');
+    const guard = { expectedInstance: current.state.instanceHandle, expectedProject: current.state.projectPath };
     if (capabilityId === 'restore_renderer') {
-      const renderer = await this.invoke(op.args.processId, { action: 'get_renderer', layerUri: op.args.layerUri, expectedInstance: current.state.instanceHandle, expectedProject: current.state.projectPath, requestId: crypto.randomUUID() });
+      const renderer = await this.invoke(op.args.processId, { action: 'get_renderer', layerUri: args.layerUri, ...guard, requestId: crypto.randomUUID() });
       if (canonical(JSON.parse(renderer.rendererJson)) !== canonical(JSON.parse(output.rendererJson))) throw new Error('Renderer changed after this job; preserve the later user style');
     }
     if (capabilityId === 'set_cim') {
-      const actual = await this.invoke(op.args.processId, { action: 'get_cim', layerUri: op.args.layerUri, layoutUri: op.args.layoutUri, mapUri:op.args.mapUri, expectedInstance: current.state.instanceHandle, expectedProject: current.state.projectPath, requestId: crypto.randomUUID() });
+      const actual = await this.invoke(op.args.processId, { action: 'get_cim', layerUri: args.layerUri, layoutUri: args.layoutUri, mapUri: args.mapUri, ...guard, requestId: crypto.randomUUID() });
       if (actual.digest !== output.afterDigest) throw new Error('CIM changed after this operation; preserve subsequent edits');
     }
-    const layer = current.state.layers.find(l => l.identity.uri === op.args.layerUri)?.identity;
+    if (capabilityId === 'restore_renderer' || capabilityId === 'set_cim') {
+      // These reads are separate SDK calls. Compare the fingerprint across the
+      // read without replacing the original snapshot or its restore guard.
+      const afterRead = await this.invoke(op.args.processId, { ...contextArgs, action: 'inspect_context', ...guard, requestId: crypto.randomUUID() });
+      if (afterRead.fingerprint !== current.fingerprint || afterRead.state.instanceHandle !== current.state.instanceHandle ||
+          afterRead.state.projectPath !== current.state.projectPath || afterRead.state.map?.uri !== current.state.map?.uri) {
+        throw new Error('STALE_CONTEXT: Pro changed during restoration checks; compare the current state again');
+      }
+    }
+    const layer = current.state.layers?.find(l => l.identity.uri === op.args.layerUri)?.identity;
     const field = { set_visibility: 'visible', set_transparency: 'transparency', rename_layer: 'name' }[op.capabilityId];
-    if (field && canonical(layer?.[field]) !== canonical(op.args[field])) throw new Error('Affected value was changed after this job; preserve the later user edit');
+    if (field && (!layer || !Object.hasOwn(output, 'after') || canonical(layer[field]) !== canonical(output.after))) throw new Error('Affected value was changed after this job; preserve the later user edit');
     if (capabilityId === 'set_camera' && canonical(current.state.camera) !== canonical(output.after)) throw new Error('Camera changed since this operation; preserve the later view');
-    return this.prepare({ capabilityId, arguments: args, authorizationScope, checks: [] });
+    return this.prepare({ capabilityId, arguments: args, authorizationScope, checks: [] }, { observedContext: current });
   }
   inside(file) { const rel = path.relative(this.root, path.resolve(file)); return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel); }
   start({ preparedId, operationKey }) {
     if (typeof operationKey !== 'string' || !operationKey.trim() || operationKey.length > 200) throw new Error('Stable operationKey required');
-    const op = this.db.prepare('SELECT * FROM operations WHERE id=?').get(preparedId);
-    if (!op) throw new Error('Unknown prepared operation');
-    const old = this.db.prepare('SELECT * FROM jobs WHERE operation_key=?').get(operationKey);
-    if (old) { if (old.hash !== op.hash) throw new Error('Operation key reused with different content'); return this.decode(old); }
-    const id = crypto.randomUUID(), time = now();
-    this.db.prepare('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?)').run(id, operationKey, op.hash, preparedId, 'queued', null, time, time);
-    setImmediate(() => this.pump());
-    return this.get(id);
+    const job = this.withTx(() => {
+      const op = this.db.prepare('SELECT hash FROM operations WHERE id=?').get(preparedId);
+      if (!op) throw new Error('Unknown prepared operation');
+      const old = this.db.prepare('SELECT * FROM jobs WHERE operation_key=?').get(operationKey);
+      if (old) { if (old.hash !== op.hash) throw new Error('Operation key reused with different content'); return this.decode(old); }
+      const id = crypto.randomUUID(), time = now();
+      this.db.prepare('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?)').run(id, operationKey, op.hash, preparedId, 'queued', null, time, time);
+      this.recordEvent(id, 'queued', null, time);
+      return this.get(id);
+    });
+    if (job.state === 'queued') setImmediate(() => this.pump());
+    return job;
   }
   resourceKeys(op) {
-    if(['ui_snapshot','ui_capture'].includes(op.capabilityId))return [`uia-read:${op.args.processId}`];
-    return [...new Set([...(op.args.processId ? [`pro:${op.args.processId}`] : []),
-      ...(op.context?.state.targets ?? []).map(t => 'data:' + (t.source?.sourcePath ?? t.uri).replaceAll('\\', '/').toLowerCase()),
-      ...(op.args.resources ?? []).map(p => 'file:' + path.resolve(p).toLowerCase())])];
+    const { args, context, capabilityId } = op;
+    if (['ui_snapshot', 'ui_capture'].includes(capabilityId)) return [`uia-read:${args.processId}`];
+    const keys = new Set();
+    if (args.processId) keys.add(`pro:${args.processId}`);
+    const state = context?.state;
+    const targets = [...(state?.targets ?? []), ...[...(state?.layers ?? []), ...(state?.tables ?? [])]
+      .filter(target => (target.identity?.uri ?? target.uri) === args.layerUri && args.layerUri)];
+    const files = [state?.projectPath, args.projectPath, args.outputPath, args.expectedOutputPath, args.reportPath,
+      ...(args.outputPaths ?? []), ...(args.inPlacePaths ?? []), ...(args.resources ?? []),
+      ...(args.inputDigests ?? []).map(input => input.path)];
+    for (const target of targets) {
+      const source = target.source?.sourcePath;
+      if (typeof source === 'string' && path.isAbsolute(source)) files.push(source);
+      else if (source || target.uri || target.identity?.uri) keys.add('data:' + (source || target.uri || target.identity.uri).toLowerCase());
+    }
+    for (const file of files) {
+      if (typeof file !== 'string' || !file) continue;
+      const dataset = datasetContainerPath(path.resolve(this.root, file)).toLowerCase();
+      keys.add('file:' + dataset.replace(/\.(shx|dbf|prj|cpg|sbn|sbx)$/, '.shp'));
+    }
+    return [...keys].sort();
   }
-  async pump() {
+  writeResourceKeys(op) {
+    return isReadOnly(op.capabilityId, op.args) ? [] : this.resourceKeys(op);
+  }
+  claim(id) {
+    return this.withTx(() => {
+      const job = this.get(id);
+      if (job.state !== 'queued') return null;
+      if (this.isCancelRequested(id)) {
+        this.change(id, 'cancelled', notStarted);
+        return null;
+      }
+      const operation = this.db.prepare('SELECT payload FROM operations WHERE id=?').get(job.operation_id);
+      if (!operation) {
+        this.change(id, 'failed', { ...notStarted, execution_status: 'rejected_before_execution', error: 'Prepared operation missing; prepare again' });
+        return null;
+      }
+      const op = JSON.parse(operation.payload);
+      const keys = this.writeResourceKeys(op);
+      const findLock = this.db.prepare('SELECT job_id, lock_state FROM resource_locks WHERE resource_key=?');
+      const locks = keys.map(key => findLock.get(key)).filter(Boolean);
+      const blockingJobs = [...new Set(locks.filter(lock => lock.lock_state === 'quarantined').map(lock => lock.job_id))];
+      if (blockingJobs.length) {
+        this.change(id, 'failed', { ...notStarted, execution_status: 'rejected_before_execution',
+          error: 'RESOURCE_QUARANTINED: inspect the affected resources and call reconcile_outcome for ' + blockingJobs.join(', '),
+          quarantine: { blockingJobs } });
+        return null;
+      }
+      if (locks.length) return null;
+      const time = now();
+      const insert = this.db.prepare("INSERT INTO resource_locks VALUES(?,?,?,'active',?,?,NULL)");
+      for (const key of keys) insert.run(key, id, job.operation_key, time, time);
+      return { job: this.change(id, 'running', null, time), op, keys };
+    });
+  }
+  pump() {
     if (this.closed || this.pumping) return; this.pumping = true;
     try {
-      for (const row of this.db.prepare("SELECT * FROM jobs WHERE state='queued' ORDER BY created,id").all()) {
-        const op = JSON.parse(this.db.prepare('SELECT payload FROM operations WHERE id=?').get(row.operation_id).payload);
-        const keys = this.resourceKeys(op); if (keys.some(k => this.resources.has(k))) continue;
-        keys.forEach(k => this.resources.add(k)); this.change(row.id, 'running');
-        const activity = { worker: null }; this.active.set(row.id, activity);
-        this.execute(row, op, activity).catch(e => this.change(row.id, 'outcome_unknown', { execution_status: 'unknown', verification_status: 'unverified', persistence_status: 'unverified', error: e.message }))
-          .finally(() => { this.active.delete(row.id); keys.forEach(k => this.resources.delete(k)); this.pump(); });
+      for (const row of this.db.prepare("SELECT id FROM jobs WHERE state='queued' ORDER BY created,id").all()) {
+        const claimed = this.claim(row.id);
+        if (!claimed) continue;
+        const activity = { worker: null, gpInFlight: false, cancelDispatch: null };
+        this.active.set(row.id, activity);
+        this.run(claimed, activity)
+          .finally(() => { this.active.delete(row.id); this.pump(); })
+          .catch(error => console.error('Job journal update failed for ' + row.id, error));
       }
     } finally { this.pumping = false; }
   }
+  async run({ job, op, keys }, activity) {
+    let outcome;
+    try { outcome = await this.execute(job, op, activity); }
+    catch (error) {
+      outcome = isReadOnly(op.capabilityId, op.args)
+        ? { state: 'failed', result: { ...unknownOutcome(error.message), execution_status: 'failed', persistence_status: 'not_saved_or_not_applicable' } }
+        : { state: 'outcome_unknown', result: unknownOutcome(error.message) };
+    }
+    try { await this.finish(job, keys, outcome); }
+    finally { await activity.cancelDispatch; }
+  }
+  async finish(job, keys, { state, result }) {
+    const dir = path.join(this.stateDir, 'receipts');
+    const receipt = path.join(dir, job.id + '.json');
+    const temporary = receipt + '.' + crypto.randomUUID() + '.tmp';
+    let receiptError;
+    try {
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(temporary, JSON.stringify({ jobId: job.id, operationKey: job.operation_key, ...result }, null, 2), { flag: 'wx' });
+      await fs.rename(temporary, receipt);
+    } catch (error) {
+      receiptError = { type: 'ReceiptWriteFailed', text: error.message };
+      await fs.unlink(temporary).catch(() => {});
+      result = { ...result, warnings: [...(result.warnings ?? []), receiptError], warning_count: (result.warning_count ?? 0) + 1 };
+    }
+    this.withTx(() => {
+      this.db.prepare(`INSERT INTO job_controls(job_id,receipt_status) VALUES(?,?)
+        ON CONFLICT(job_id) DO UPDATE SET receipt_status=excluded.receipt_status`).run(job.id, receiptError ? 'write_failed' : 'written');
+      if (receiptError) this.recordEvent(job.id, 'warning', receiptError);
+      this.change(job.id, state, result);
+      if (state === 'outcome_unknown') this.quarantineResources(job, keys, result.error ?? 'Unreconciled execution outcome');
+      else this.db.prepare('DELETE FROM resource_locks WHERE job_id=?').run(job.id);
+    });
+  }
   async execute(job, op, activity) {
     let value;
-    const readOnly = nativeDefinitions.get(op.capabilityId)?.[4] || ['inspect_context', 'get_cim', 'get_ui_result','get_operation_events','get_gp_history','evaluate_arcade','list_tables',...authoringReads].includes(op.capabilityId);
+    const readOnly = isReadOnly(op.capabilityId, op.args);
+    const beforeDispatch = () => {
+      if (this.isCancelRequested(job.id)) throw new CancelledBeforeDispatch();
+    };
     try {
+      beforeDispatch();
       for (const input of op.args.inputDigests ?? []) if (await this.fileDigest(input.path) !== input.sha256) throw new Error('STALE_INPUT: prepared workflow source changed');
       if (op.capabilityId.startsWith('worker.')) {
         if (op.args.scriptPath && crypto.createHash('sha256').update(await fs.readFile(op.args.scriptPath)).digest('hex') !== op.args.scriptSha256) throw new Error('STALE_SCRIPT: prepared script bytes changed');
-        value = await this.worker({ ...op.args, mode: op.capabilityId.slice(7) }, job.id, activity);
+        beforeDispatch();
+        value = await this.worker({ ...op.args, mode: op.capabilityId.slice(7) }, job.id, activity, beforeDispatch);
         if (op.capabilityId === 'worker.catalog' && value.execution_status === 'succeeded') await this.persistCatalog(value);
       } else {
         const c = op.context;
@@ -496,22 +678,30 @@ export class Engine {
         const originalUi=op.capabilityId==='get_ui_result'?this.db.prepare('SELECT o.payload FROM jobs j JOIN operations o ON o.id=j.operation_id WHERE j.operation_key=?').get(op.args.uiOperationKey):null;
         const useHelper=helperActions.includes(op.capabilityId)||(originalUi&&['ui_action','ui_window_action'].includes(JSON.parse(originalUi.payload).capabilityId));
         if(useHelper) {
+          beforeDispatch();
           if(!readOnly){const current=await this.context({...op.args,contextPurpose:op.capabilityId});if(current.fingerprint!==c.fingerprint)throw Error('STALE_CONTEXT: inspect the project again before the UI action');}
-          value=await this.uia.request(op.capabilityId,request);
+          beforeDispatch();
+          value=await this.uia.request(op.capabilityId,request,beforeDispatch);
           if(value._ui?.instanceHandle!==c.state.instanceHandle)throw Error('UIA instance identity mismatch');
         } else {
-          value = await this.invoke(op.args.processId,request);
+          beforeDispatch();
+          activity.gpInFlight = op.capabilityId === 'run_gp_generic';
+          try { value = await this.invoke(op.args.processId,request); }
+          finally { activity.gpInFlight = false; }
           if (value._bridge?.instanceHandle !== c.state.instanceHandle) throw new Error('Native instance identity mismatch');
         }
       }
     } catch (e) {
+      if (e instanceof CancelledBeforeDispatch) return { state: 'cancelled', result: notStarted };
       if (e.message.startsWith('SAVE_PROJECT_FAILED:')) {
-        this.change(job.id, 'failed', { execution_status: 'save_failed', verification_status: 'unverified', persistence_status: 'project_not_saved; in_memory_changes_retained; data_save_separate', error: e.message,
-          next: 'Inspect the existing in-memory changes and file condition; retry only save_project, never replay the edits' }); return;
+        return { state: 'failed', result: { execution_status: 'save_failed', verification_status: 'unverified', persistence_status: 'project_not_saved; in_memory_changes_retained; data_save_separate', error: e.message,
+          next: 'Inspect the existing in-memory changes and file condition; retry only save_project, never replay the edits' } };
       }
       const precondition = /STALE_|INVALID_REQUEST:|EXPIRED_REQUEST|PROJECT_NOT_READY|START_PAGE_REQUIRED|UNKNOWN_CRS|EMPTY_SELECTION|UI_FOREGROUND_MISMATCH|UI_FOCUS_MISMATCH|UI_FOCUS_MISSING|UI_MODAL_ACTIVE|UI_POINT_OBSCURED|UI_INPUT_BUSY|UI_WINDOW_MISMATCH|UI_WINDOW_MISSING|UI_WINDOW_MINIMIZED|Credential controls require direct user input|Native command is unavailable in the current context|Target feature layer not found in active map|Concurrent change or expected value mismatch/.test(e.message);
-      this.change(job.id, precondition || readOnly ? 'failed' : 'outcome_unknown', { execution_status: precondition ? 'rejected_before_execution' : readOnly ? 'failed' : 'unknown', verification_status: 'unverified', persistence_status: readOnly ? 'not_saved_or_not_applicable' : 'unverified', error: e.message,
-        next: precondition ? 'Read current context and prepare again' : readOnly ? 'Correct the read request and prepare it again' : 'Inspect existing outputs and state; never replay this write automatically' }); return;
+      return { state: precondition || readOnly ? 'failed' : 'outcome_unknown', result: {
+        execution_status: precondition ? 'rejected_before_execution' : readOnly ? 'failed' : 'unknown',
+        verification_status: 'unverified', persistence_status: readOnly ? 'not_saved_or_not_applicable' : 'unverified', error: e.message,
+        next: precondition ? 'Read current context and prepare again' : readOnly ? 'Correct the read request and prepare it again' : 'Inspect existing outputs and state; never replay this write automatically' } };
     }
     const execution = value.executionStatus ?? value.execution_status ?? 'succeeded';
     const declaredOutputs = [...new Set([...(op.args.outputPath?[op.args.outputPath]:[]),...(op.args.outputPaths??[])])];
@@ -550,38 +740,103 @@ export class Engine {
     const result = { execution_status: execution, verification_status: verification, persistence_status: residuals ? 'staged_residuals_inspected_or_reported; output_not_accepted' : value.saved ? 'save_reported; independent reopen still required' : value.persisted || value.outputPath || declaredOutputs.length ? 'output_reported; verify readback' : value.persistence_status ?? 'not_saved_or_not_applicable',
       outputs: value, declared_outputs:declaredOutputs, residuals, checks, warnings, warning_count: rawWarningCount + residualWarnings.length, recovery: op.recovery,
       changes: value.rows ?? value.before ?? null };
-    await fs.writeFile(path.join(this.root, 'state', 'receipts', job.id + '.json'), JSON.stringify({ jobId: job.id, operationKey: job.operation_key, ...result }, null, 2));
-    this.change(job.id, execution === 'cancelled' ? 'cancelled' : execution === 'failed' ? 'failed' : execution === 'unknown' ? 'outcome_unknown' : 'completed', result);
+    return { state: execution === 'cancelled' ? 'cancelled' : execution === 'failed' ? 'failed' : execution === 'unknown' ? 'outcome_unknown' : 'completed', result };
+  }
+  isCancelRequested(id) {
+    return Boolean(this.db.prepare('SELECT cancel_requested_at FROM job_controls WHERE job_id=?').get(id)?.cancel_requested_at);
   }
   async cancel(id) {
-    const job = this.get(id);
-    if (job.state === 'queued') return this.change(id, 'cancelled', { execution_status: 'not_started', verification_status: 'not_applicable', persistence_status: 'no_side_effects' });
-    if (!['running', 'cancel_requested'].includes(job.state)) return job;
-    this.change(id, 'cancel_requested', { note: 'Cancellation requested; stop is not yet confirmed; outputs must be inspected.' });
-    const op = JSON.parse(this.db.prepare('SELECT payload FROM operations WHERE id=?').get(job.operation_id).payload);
-    if (op.capabilityId === 'run_gp_generic') await this.invoke(op.args.processId, { action: 'cancel_operation', operationKey: job.operation_key, requestId: crypto.randomUUID() });
-    // Arbitrary Python is not killed: GP/native children may still be committing.
+    const job = this.withTx(() => {
+      const current = this.get(id);
+      if (!['queued', 'running', 'cancel_requested'].includes(current.state)) return current;
+      const time = now();
+      this.db.prepare(`INSERT INTO job_controls(job_id,cancel_requested_at) VALUES(?,?)
+        ON CONFLICT(job_id) DO UPDATE SET cancel_requested_at=COALESCE(job_controls.cancel_requested_at,excluded.cancel_requested_at)`).run(id, time);
+      if (current.state === 'queued') return this.change(id, 'cancelled', notStarted, time);
+      if (current.state === 'cancel_requested') return current;
+      return this.change(id, 'cancel_requested', { note: 'Cancellation requested; stop is not yet confirmed; outputs must be inspected.' }, time);
+    });
+    const activity = this.active.get(id);
+    if (job.state === 'cancel_requested' && activity?.gpInFlight) {
+      activity.cancelDispatch ??= this.dispatchGpCancellation(job, activity);
+      await activity.cancelDispatch;
+    }
     return this.get(id);
+  }
+  async dispatchGpCancellation(job, activity) {
+    const op = JSON.parse(this.db.prepare('SELECT payload FROM operations WHERE id=?').get(job.operation_id).payload);
+    for (let attempt = 1; attempt <= 3 && activity.gpInFlight; attempt++) {
+      const time = now();
+      this.withTx(() => {
+        this.db.prepare("UPDATE job_controls SET cancel_dispatched_at=?, cancel_dispatch_status='dispatching' WHERE job_id=?").run(time, job.id);
+        this.recordEvent(job.id, 'cancel_dispatch', { attempt, status: 'dispatching' }, time);
+      });
+      let status, error;
+      try {
+        const reply = await this.invoke(op.args.processId, { action: 'cancel_operation', operationKey: job.operation_key, requestId: crypto.randomUUID(),
+          expectedInstance: op.context.state.instanceHandle, expectedProject: op.context.state.projectPath });
+        status = reply.cancelRequested === true ? 'accepted' : reply.cancelRequested === false ? 'not_registered' : 'unconfirmed_response';
+      } catch (failure) {
+        status = 'dispatch_failed'; error = failure.message;
+      }
+      this.withTx(() => {
+        this.db.prepare('UPDATE job_controls SET cancel_dispatch_status=? WHERE job_id=?').run(status, job.id);
+        this.recordEvent(job.id, 'cancel_dispatch', { attempt, status, error });
+      });
+      if (status !== 'not_registered') break;
+      if (attempt < 3 && activity.gpInFlight) await delay(25);
+    }
+  }
+  reconcileOutcome({ jobId, resolution, evidenceSummary, authorizationScope }) {
+    if (!reconciliationResolutions.has(resolution)) throw new Error('A supported outcome resolution is required');
+    if (typeof evidenceSummary !== 'string' || !evidenceSummary.trim()) throw new Error('Outcome evidence summary required');
+    if (typeof authorizationScope !== 'string' || !authorizationScope.trim()) throw new Error('Current task authorization scope required');
+    const reconciled = this.withTx(() => {
+      const job = this.get(jobId);
+      if (job.state !== 'outcome_unknown') throw new Error('Only outcome_unknown jobs can be reconciled');
+      const prior = job.result?.reconciliation;
+      if (prior?.resolution === resolution && prior.evidenceSummary === evidenceSummary && prior.authorizationScope === authorizationScope) return job;
+      const reconciledAt = now(), reconciliation = { resolution, evidenceSummary, authorizationScope, reconciledAt };
+      const releasedKeys = new Set(this.db.prepare("SELECT resource_key FROM resource_locks WHERE job_id=? AND lock_state='quarantined'").all(jobId).map(row => row.resource_key));
+      this.db.prepare(`INSERT INTO job_controls(job_id,reconciled_at,reconciliation_status,reconciliation_note) VALUES(?,?,?,?)
+        ON CONFLICT(job_id) DO UPDATE SET reconciled_at=excluded.reconciled_at, reconciliation_status=excluded.reconciliation_status,
+        reconciliation_note=excluded.reconciliation_note`).run(jobId, reconciledAt, resolution, JSON.stringify({ evidenceSummary, authorizationScope }));
+      this.db.prepare('UPDATE jobs SET result=?, updated=? WHERE id=?').run(JSON.stringify({ ...job.result, reconciliation }), reconciledAt, jobId);
+      this.recordEvent(jobId, 'reconciled', reconciliation, reconciledAt);
+      this.db.prepare("DELETE FROM resource_locks WHERE job_id=? AND lock_state='quarantined'").run(jobId);
+      if (releasedKeys.size) this.restoreQuarantines(releasedKeys);
+      return this.get(jobId);
+    });
+    setImmediate(() => this.pump());
+    return reconciled;
   }
   async fileDigest(file) {
     const hash = crypto.createHash('sha256');
     for await (const chunk of fsSync.createReadStream(file)) hash.update(chunk);
     return hash.digest('hex');
   }
-  async worker(request, jobId, activity) {
-    const dir = path.join(this.root, 'state', 'workers'); await fs.mkdir(dir, { recursive: true });
+  async worker(request, jobId, activity, beforeDispatch) {
+    const dir = path.join(this.stateDir, 'workers'); await fs.mkdir(dir, { recursive: true });
     const file = path.join(dir, jobId + '.json'); await fs.writeFile(file, JSON.stringify(request));
-    const config = JSON.parse(await fs.readFile(path.join(this.root, 'config.local.json'), 'utf8'));
+    const config = JSON.parse(await fs.readFile(this.configPath, 'utf8'));
+    if (typeof config?.proPython !== 'string' || !config.proPython.trim()) throw new Error('Configured Pro Python path required');
+    const installedScript = path.join(this.installRoot, 'src', 'arcpy_worker.py');
+    const workerScript = fsSync.existsSync(installedScript) ? installedScript : fileURLToPath(new URL('./arcpy_worker.py', import.meta.url));
     const log = await fs.open(path.join(dir, jobId + '.log'), 'w');
     const userHome = os.homedir();
     try {
+      beforeDispatch?.();
       await new Promise((resolve, reject) => {
-        const child = spawn(config.proPython, ['-u', path.join(this.root, 'src', 'arcpy_worker.py'), file], { windowsHide: true,
-          env: { ...process.env, USERPROFILE: userHome, APPDATA: process.env.APPDATA || path.join(userHome, 'AppData', 'Roaming'), LOCALAPPDATA: process.env.LOCALAPPDATA || path.join(userHome, 'AppData', 'Local'), PYTHONIOENCODING: 'utf-8' }, stdio: ['ignore', log.fd, log.fd] });
+        const child = spawn(config.proPython, ['-u', workerScript, file], { windowsHide: true,
+          env: { ...process.env, ARCGIS_PRO_AGENT_WORKSPACE_ROOT: this.workspaceRoot,
+            USERPROFILE: userHome, APPDATA: process.env.APPDATA || path.join(userHome, 'AppData', 'Roaming'),
+            LOCALAPPDATA: process.env.LOCALAPPDATA || path.join(userHome, 'AppData', 'Local'), PYTHONIOENCODING: 'utf-8' },
+          stdio: ['ignore', log.fd, log.fd] });
         activity.worker = child; child.once('error', reject); child.once('exit', code => code === 0 ? resolve() : reject(new Error('Worker exited ' + code + '; inspect ' + file.replace('.json', '.result.json'))));
       });
       return JSON.parse(await fs.readFile(file.replace(/\.json$/, '.result.json'), 'utf8'));
     } catch (e) {
+      if (e instanceof CancelledBeforeDispatch) throw e;
       try { return JSON.parse(await fs.readFile(file.replace(/\.json$/, '.result.json'), 'utf8')); } catch { throw e; }
     } finally { await log.close(); }
   }

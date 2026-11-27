@@ -2,9 +2,10 @@ import net from 'node:net';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Engine } from './engine.mjs';
-import { PIPE, ROOT } from './client.mjs';
+import { resolveRuntimePaths, ROOT } from './client.mjs';
 
-await fs.mkdir(path.join(ROOT, 'state', 'receipts'), { recursive: true });
+const paths = resolveRuntimePaths(ROOT);
+await fs.mkdir(path.join(paths.stateDir, 'receipts'), { recursive: true });
 // Windows named-pipe binding is exclusive and the OS releases it on process exit.
 // Claim it before opening/recovering the job database. Legacy daemon.lock files
 // are no longer ownership evidence and are left untouched, including corrupt ones.
@@ -20,7 +21,8 @@ const server = net.createServer(socket => {
     try {
       request = JSON.parse(buffer.slice(0, end)); const a = request.args ?? {}; let result;
       switch (request.action) {
-        case 'status': result = { pid: process.pid, activeJobs: [...engine.active.keys()], queued: engine.db.prepare("SELECT count(*) n FROM jobs WHERE state='queued'").get().n, protocol: 'arcgis-pro-agent/v1' }; break;
+        case 'status': result = { pid: process.pid, activeJobs: [...engine.active.keys()], queued: engine.db.prepare("SELECT count(*) n FROM jobs WHERE state='queued'").get().n, protocol: 'arcgis-pro-agent/v1',
+          stateDir: paths.stateDir, installRoot: paths.installRoot, workspaceRoot: paths.workspaceRoot }; break;
         case 'discover_instances': result = await engine.discover(); break;
         case 'inspect_context': result = await engine.context(a); break;
         case 'search_capabilities': result = engine.search(a.query, a.limit); break;
@@ -31,6 +33,7 @@ const server = net.createServer(socket => {
         case 'get_job': case 'inspect_artifacts': result = engine.get(a.jobId); break;
         case 'get_job_progress': result = await engine.progress(a.jobId,a.afterSequence,a.limit); break;
         case 'cancel_job': result = await engine.cancel(a.jobId); break;
+        case 'reconcile_outcome': result = engine.reconcileOutcome(a); break;
         case 'lookup_operation': result = engine.decode(engine.db.prepare('SELECT * FROM jobs WHERE operation_key=?').get(a.operationKey)); break;
         case 'shutdown':
           if (engine.active.size || engine.db.prepare("SELECT count(*) n FROM jobs WHERE state='queued'").get().n) throw new Error('Jobs remain active/queued; wait or cancel before shutdown');
@@ -46,10 +49,10 @@ server.on('error', e => {
   if (e.code === 'EADDRINUSE') return; // Another starter owns the same companion.
   console.error(e); process.exitCode = 1;
 });
-server.listen(PIPE, () => {
+server.listen(paths.pipe, () => {
   try {
-    engine = new Engine(ROOT);
-    console.error(JSON.stringify({ event: 'ready', pid: process.pid, pipe: PIPE }));
+    engine = new Engine(paths.workspaceRoot, { installRoot: paths.installRoot, stateDir: paths.stateDir, configPath: paths.configPath });
+    console.error(JSON.stringify({ event: 'ready', pid: process.pid, pipe: paths.pipe }));
   } catch (e) {
     console.error(e); process.exitCode = 1; server.close();
   }

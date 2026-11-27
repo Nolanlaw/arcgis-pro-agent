@@ -18,6 +18,7 @@ const tools = [
   ['get_job_progress', 'Read real native GP phases, messages, progress and history linkage without waiting for the write queue; retains observed events in the job journal.', {jobId:text,afterSequence:z.number().int().nonnegative().default(0),limit:z.number().int().min(1).max(500).default(100)}, true],
   ['lookup_operation', 'Recover the existing job by operation key when start response was lost.', { operationKey: text }, true],
   ['cancel_job', 'Cancel queued jobs or request cooperative native GP cancellation. Running Python is not forcibly killed. Actual cancellation must be confirmed.', { jobId: text }, false],
+  ['reconcile_outcome', 'Record an independently checked outcome and release this job’s resource quarantine. Provide the observed evidence and the current user authorization scope. The original operation key remains reserved.', { jobId: text, resolution: z.enum(['confirmed_applied', 'confirmed_not_applied', 'manual_cleanup_completed']), evidenceSummary: text, authorizationScope: text }, false],
   ['inspect_artifacts', 'Read recorded output provenance and independent check results for this job.', { jobId: text }, true],
   ['restore_operation', 'Prepare a compared restoration of a supported display operation. It preserves later edits to the affected value; run returned preparedId with a new operationKey.', { jobId: text, authorizationScope: text }, true],
 ];
