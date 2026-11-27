@@ -1,4 +1,5 @@
 import * as z from 'zod/v4';
+import { diagnoseMapDrawing, drawingLayersSchema } from './project_diff.mjs';
 
 const name = z.string().trim().min(1).max(256);
 const count = z.number().int().nonnegative();
@@ -32,13 +33,20 @@ const dimensions = { rows: dimension.optional(), columns: dimension.optional(), 
 const vector = z.strictObject({
   featureCount: count, meanVertices: dimension.optional(), maxVertices: dimension.optional(), attributeBytes: count.optional(),
 }).refine(v => !v.maxVertices || !v.meanVertices || v.maxVertices >= v.meanVertices, 'maxVertices is smaller than meanVertices');
-const costFields = { operator: name.optional(), outputVolumeFreeBytes: count.optional(), envelope: spatialEnvelopeSchema.optional() };
+const costFields = { operator: name.optional(), outputVolumeFreeBytes: count.optional(),
+  envelope: spatialEnvelopeSchema.optional(), drawingLayers: drawingLayersSchema.optional() };
+const storageSamples = z.array(z.strictObject({
+  uncompressedBytes: dimension, storedBytes: dimension,
+})).min(2).max(256);
+const pairSample = z.strictObject({ tested: dimension, matched: count })
+  .refine(sample => sample.matched <= sample.tested, 'Matched pairs cannot exceed tested pairs');
 
 export const spatialPlanSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('raster'), ...costFields,
     input: z.strictObject({ ...dimensions, bands: dimension, dataType }),
     output: z.strictObject({ ...dimensions, bands: dimension.optional(), dataType: dataType.optional() }).optional(),
+    storageSamples: storageSamples.optional(),
   }),
   z.strictObject({
     kind: z.literal('vector'), ...costFields, input: vector, otherInputs: z.array(vector).max(20).optional(),
@@ -46,6 +54,7 @@ export const spatialPlanSchema = z.discriminatedUnion('kind', [
       minFeatureCount: count.optional(), maxFeatureCount: count.optional(),
       meanVertices: dimension.optional(), maxVertices: dimension.optional(), attributeBytes: count.optional(),
     }).optional(),
+    candidatePairSample: pairSample.optional(),
   }),
 ]);
 
@@ -166,9 +175,25 @@ const criticalSize = 50 * GiB;
 const maxRasterCells = 1_000_000_000;
 const cap = value => Math.min(Math.ceil(value), Number.MAX_SAFE_INTEGER);
 
+function sampledPairRange({ tested, matched }, population, countMin, countMax, smallRow, largeRow) {
+  // Wilson score interval for a uniform sample of candidate pairs. It
+  // estimates matching pairs, which need not equal output feature count.
+  const z = 1.959963984540054, p = matched / tested;
+  const divisor = 1 + z ** 2 / tested;
+  const center = (p + z ** 2 / (2 * tested)) / divisor;
+  const radius = z * Math.sqrt(p * (1 - p) / tested + z ** 2 / (4 * tested ** 2)) / divisor;
+  const lower = Math.max(countMin, Math.floor(population * Math.max(0, center - radius)));
+  const upper = Math.min(countMax, Math.ceil(population * Math.min(1, center + radius)));
+  return { kind: 'matching_pairs', method: 'wilson_95', tested, matched,
+    minMatchingPairs: cap(population * Math.max(0, center - radius)),
+    maxMatchingPairs: cap(population * Math.min(1, center + radius)),
+    ...(lower <= upper && { oneFeaturePerPairMinBytes: cap(lower * smallRow), oneFeaturePerPairMaxBytes: cap(upper * largeRow) }) };
+}
+
 export function explainSpatialPlan(rawPlan) {
-  const { kind, operator, input, otherInputs = [], output = {}, outputVolumeFreeBytes, envelope } = spatialPlanSchema.parse(rawPlan);
-  let min, max, basis, work = 0;
+  const { kind, operator, input, otherInputs = [], output = {}, outputVolumeFreeBytes, envelope, drawingLayers,
+    storageSamples: observedStorage, candidatePairSample } = spatialPlanSchema.parse(rawPlan);
+  let min, max, basis, sampleEstimate, work = 0;
   const reasons = [];
   const sizeReason = reason => reasons.push({ code: 'DANGEROUS_OUTPUT_SIZE', reason });
   if (kind === 'raster') {
@@ -180,6 +205,11 @@ export function explainSpatialPlan(rawPlan) {
     // Upper bound uses byte-aligned samples plus an overview/storage allowance.
     max = work * Math.ceil(bits / 8) * 1.4;
     basis = { rows: cap(rows), columns: cap(columns), bands, bitsPerSample: bits, format: 'uncompressed_raster' };
+    if (observedStorage) {
+      const ratios = observedStorage.map(row => row.storedBytes / row.uncompressedBytes);
+      sampleEstimate = { kind: 'stored_raster', method: 'observed_tile_ratio_range', tiles: ratios.length,
+        minBytes: cap(min * Math.min(...ratios)), maxBytes: cap(min * Math.max(...ratios)) };
+    }
     if (rows * columns > maxRasterCells) sizeReason('Output grid exceeds one billion cells');
   } else {
     const overlay = /^(intersect|pairwiseintersect|union|spatialjoin|identity|generatenear)$/.test(operatorKey(operator));
@@ -188,7 +218,8 @@ export function explainSpatialPlan(rawPlan) {
     }
     const inputs = [input, ...otherInputs];
     const candidates = overlay
-      ? inputs.reduce((product, dataset) => product * Math.max(1, dataset.featureCount), 1)
+      ? inputs.some(dataset => dataset.featureCount === 0) ? 0
+        : inputs.reduce((product, dataset) => product * dataset.featureCount, 1)
       : inputs.reduce((sum, dataset) => sum + dataset.featureCount, 0);
     const vertices = output.meanVertices ?? input.meanVertices ?? 12;
     const defaultMaxVertices = /buffer/.test(operatorKey(operator)) ? 128 : vertices * 4;
@@ -202,6 +233,13 @@ export function explainSpatialPlan(rawPlan) {
     if (lowerCount > upperCount || maximumVertices < vertices) throw Error('Invalid vector cost bounds');
     min = lowerCount * (32 + attributes + 16 * vertices);
     max = upperCount * (128 + attributes + 32 * maximumVertices);
+    if (candidatePairSample) {
+      if (!overlay || inputs.length !== 2 || candidatePairSample.tested > candidates) {
+        throw Error('Pair sampling requires two overlay inputs and a sample within their candidate population');
+      }
+      sampleEstimate = sampledPairRange(candidatePairSample, candidates, lowerCount, upperCount,
+        32 + attributes + 16 * vertices, 128 + attributes + 32 * maximumVertices);
+    }
     work = Math.max(candidates, upperCount);
     basis = { minFeatureCount: lowerCount, maxFeatureCount: cap(upperCount), candidateCount: cap(candidates), maximumVertices, attributeBytes: attributes };
     if (overlay && candidates > 10_000_000) sizeReason('Overlay exceeds ten million potential feature combinations');
@@ -218,5 +256,6 @@ export function explainSpatialPlan(rawPlan) {
     : work >= 1e8 || max > sizeLimit ? 'tens_of_minutes' : work >= 1e6 || max > GiB ? 'minutes' : 'seconds';
   return { minBytes: cap(min), maxBytes: cap(max), estimatedPeakBytes: cap(peak), estimatedDurationBand, riskLevel,
     blocked: reasons.length > 0, ...(reasons.length && { code: reasons[0].code }), reasons, basis,
+    ...(sampleEstimate && { sampleEstimate }), ...(drawingLayers && { drawingDiagnostics: diagnoseMapDrawing(drawingLayers) }),
     ...(peak > Number.MAX_SAFE_INTEGER && { estimatesCapped: true }), ...(spatialEnvelope && { spatialEnvelope }) };
 }

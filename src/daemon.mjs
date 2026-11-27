@@ -36,7 +36,9 @@ const server = net.createServer(socket => {
         case 'search_capabilities': result = engine.search(a.query, a.limit); break;
         case 'describe_capability': result = await engine.describe(a.capabilityId); break;
         case 'diagnose_error': result = engine.diagnose(a); break;
-        case 'explain_plan': case 'carto_critic_review': result = await engine.localAnalysis(action, a); break;
+        case 'explain_plan': case 'carto_critic_review':
+        case 'plan_project_diff': case 'detect_project_drift': case 'build_project_apply_plan': case 'diagnose_map_drawing':
+          result = await engine.localAnalysis(action, a); break;
         case 'prepare_operation': result = await engine.prepare(a); break;
         case 'restore_operation': result = await engine.restore(a); break;
         case 'start_job': case 'execute_workflow': result = engine.start(a); break;

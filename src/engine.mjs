@@ -25,6 +25,8 @@ import { reviewCartography } from './core/carto_critic.mjs';
 import { diffCim, mergeCimChanges } from './core/cim_diff.mjs';
 import { compileRftFusion } from './core/rft_fusion.mjs';
 import { explainSpatialPlan, validateSpatialEnvelope } from './core/spatial_explain.mjs';
+import { applyProjectPlan, buildApplyPlan, detectProjectDrift, diagnoseMapDrawing, planProjectDiff } from './core/project_diff.mjs';
+import { auditGeoreferencing, compileCimChartContract, filterBimElements, filterLasPoints, profileNumericField } from './core/domain_contracts.mjs';
 
 export { supportedProtocols } from './core/protocol.mjs';
 export { ArtifactStore } from './core/artifact_store.mjs';
@@ -35,7 +37,7 @@ const digest = value => crypto.createHash('sha256').update(canonical(value)).dig
 const now = () => new Date().toISOString();
 const terminal = new Set(['completed', 'failed', 'cancelled', 'outcome_unknown']);
 const frozenFileTransfers = new Set(['worker.reproject', 'worker.schema_clone', 'worker.workflow',
-  'worker.topology_audit', 'worker.gp', 'run_gp_generic', 'run_geoprocessing', 'export_features']);
+  'worker.topology_audit', 'worker.gp', 'worker.open_geo_export', 'run_gp_generic', 'run_geoprocessing', 'export_features']);
 const nativeDataWrites = new Set(['save_edits', 'edit_feature_batch', 'create_feature', 'update_attributes']);
 const aclInputKeys = ['inputPath', 'resultPath'];
 const stagedWriteKeys = ['outputPath', 'reportPath', 'expectedOutputPath'];
@@ -170,11 +172,12 @@ export class Engine {
     }
     const ranked = this.semanticSearch.search(query);
     const legacyCapabilities = this.capabilities.search(terms, limit);
-    const capabilityMatches = ranked.filter(item => item.kind === 'capability')
+    const capabilityMatches = ranked.filter(item => item.kind === 'capability' || item.kind === 'recipe')
       .filter(item => this.capabilities.get(item.id)?.searchable !== false)
       .map(({ id, description }) => {
         const entry = this.capabilities.get(id);
-        return { id, description, ...(entry.native ? { readOnly: entry.readOnly } : {}), implemented: true };
+        return { id, description, ...(entry.native ? { readOnly: entry.readOnly } : {}),
+          ...(entry.recipe && { recipe: entry.recipe }), implemented: true };
       });
     const matches = [...new Map([...legacyCapabilities, ...capabilityMatches].map(item => [item.id, item])).values()].slice(0, limit);
     const tools = terms.length ? ranked.filter(item => item.kind === 'geoprocessing' && (!catalog || item.installed))
@@ -202,6 +205,15 @@ export class Engine {
       case 'compile_rft_fusion': return compileRftFusion(args);
       case 'explain_plan': return explainSpatialPlan(args.plan);
       case 'validate_spatial_envelope': return validateSpatialEnvelope(args);
+      case 'plan_project_diff': return planProjectDiff(args.desired, args.current);
+      case 'detect_project_drift': return detectProjectDrift(args.lastApplied, args.liveObserved);
+      case 'build_project_apply_plan': return buildApplyPlan(args);
+      case 'diagnose_map_drawing': return diagnoseMapDrawing(args.layers);
+      case 'compile_cim_chart_contract': return compileCimChartContract(args);
+      case 'profile_numeric_field': return profileNumericField(args);
+      case 'filter_las_points': return filterLasPoints(args);
+      case 'filter_bim_elements': return filterBimElements(args);
+      case 'audit_georeferencing': return auditGeoreferencing(args);
       case 'carto_critic_review': {
         const { layout, pdfPath, visualInput, visualResponse } = args;
         let pdfEvidence;
@@ -312,6 +324,31 @@ export class Engine {
       for (const binding of codeActInputs) input(binding.declared);
     }
     this.checkWrites(capabilityId, args, null);
+    if (capability.recipe) {
+      const recipe = this.capabilities.recipes.plan(capability.recipe, args);
+      this.mounts.check(args.outputPath, { write: true, workspaceOnly: true, directory: true });
+      for (const filename of recipe.inputPaths) {
+        const real = input(filename);
+        if (/\.(aprx|json|xml|lyrx)$/i.test(real)) pinned.add(real);
+      }
+      // A connection artifact is delegated to ArcPy by path; do not hash or
+      // open its contents in the journal evidence pipeline.
+      if (recipe.connectionPath) {
+        const connection = this.mounts.check(recipe.connectionPath);
+        if (connection.warning) mountWarnings.add(connection.warning);
+      }
+    }
+    if (['worker.open_geo_query', 'worker.open_geo_export', 'worker.project_snapshot', 'worker.project_apply'].includes(capabilityId)) {
+      args.inputPath = input(args.inputPath);
+    }
+    if (capabilityId === 'worker.portal_stage_service_draft') {
+      args.projectPath = input(args.projectPath);
+      pinned.add(args.projectPath);
+    }
+    if (capabilityId === 'worker.project_apply') {
+      applyProjectPlan(args.current, args.plan, args.confirmationToken);
+      pinned.add(args.inputPath);
+    }
     if (capabilityId === 'worker.workflow' && args.spatialPlan) spatialExplain = await this.checkSpatialWorkflow(args);
     if (capabilityId === 'carto_critic_review' && args.pdfPath) args.pdfPath = input(args.pdfPath, true);
     if (capabilityId === 'open_project') {
@@ -490,7 +527,8 @@ export class Engine {
     if (capabilityId === 'open_project') args.projectDigest = args.inputDigests[0].sha256;
     if (capabilityId === 'worker.script') args.scriptSha256 = args.inputDigests.find(entry => entry.path === args.scriptPath).sha256;
     const fileTransfer = frozenFileTransfers.has(capabilityId) && (args.outputPath || args.outputPaths?.length);
-    const sourceBackend = capabilityId.startsWith('worker.') ? 'arcpy_worker' : 'native_pro';
+    const sourceBackend = capabilityId.startsWith('worker.open_geo_') ? 'open_geo'
+      : capabilityId.startsWith('worker.') ? 'arcpy_worker' : 'native_pro';
     const semantics = fileTransfer
       ? { sourceBackend, ...intent.semantics, targetBackend: 'file' }
       : intent.semantics;
@@ -713,6 +751,13 @@ export class Engine {
         value = this.diagnose(op.args);
       } else if (this.capabilities.get(op.capabilityId)?.localAnalysis) {
         value = await this.localAnalysis(op.capabilityId, op.args);
+      } else if (this.capabilities.get(op.capabilityId)?.recipe) {
+        const { inputDigests, ...parameters } = op.args;
+        const entry = this.capabilities.get(op.capabilityId);
+        const recipe = this.capabilities.recipes.plan(entry.recipe, parameters);
+        beforeDispatch();
+        value = await this.worker({ mode: 'recipe', outputPath: parameters.outputPath, recipe, inputDigests },
+          job.id, activity, beforeDispatch);
       } else if (op.capabilityId.startsWith('worker.')) {
         if (op.args.scriptPath && await this.fileDigest(this.mounts.check(op.args.scriptPath, { workspaceOnly: true }).path) !== op.args.scriptSha256) throw new Error('STALE_SCRIPT: prepared script bytes changed');
         const { spatialPlan, ...workerArgs } = op.args;

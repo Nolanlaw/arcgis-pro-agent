@@ -9,8 +9,33 @@ import { cartoCriticSchema } from './carto_critic.mjs';
 import { cimDiffSchema, cimMergeSchema } from './cim_diff.mjs';
 import { rftFusionSchema } from './rft_fusion.mjs';
 import { spatialEnvelopeSchema, spatialPlanSchema } from './spatial_explain.mjs';
+import { drawingLayersSchema, projectApplyPlanSchema, projectDiffSchema, projectSnapshotSchema } from './project_diff.mjs';
+import { bimFilterSchema, chartContractSchema, georeferencingAuditSchema, lasFilterSchema, numericProfileSchema } from './domain_contracts.mjs';
+import { RecipeRegistry } from './recipe_registry.mjs';
 
 export const explainPlanSchema = z.strictObject({ plan: spatialPlanSchema });
+const filePath = z.string().min(1).max(4096);
+const fieldName = z.string().min(1).max(512);
+const columns = z.array(fieldName).min(1).max(512);
+const scalar = z.union([z.string().max(32768), z.number(), z.boolean()]);
+const coveringPath = z.array(fieldName).min(1).max(8);
+const openGeoFields = {
+  inputPath: filePath, columns: columns.optional(),
+  filters: z.array(z.union([
+    z.strictObject({ column: fieldName, op: z.enum(['eq', 'ne', 'lt', 'lte', 'gt', 'gte']), value: scalar }),
+    z.strictObject({ column: fieldName, op: z.literal('in'), value: z.array(scalar).min(1).max(1000) }),
+    z.strictObject({ column: fieldName, op: z.enum(['isNull', 'notNull']) }),
+  ])).max(100).default([]),
+  bbox: z.tuple([z.number(), z.number(), z.number(), z.number()]).optional(),
+  bboxColumns: z.strictObject({ xmin: coveringPath, ymin: coveringPath, xmax: coveringPath, ymax: coveringPath }).optional(),
+};
+const queryFields = {
+  groupBy: columns.optional(),
+  aggregates: z.array(z.strictObject({ op: z.enum(['count', 'min', 'max', 'sum', 'avg']),
+    column: fieldName.optional(), as: fieldName })).min(1).max(100).optional(),
+  limit: z.number().int().min(1).max(10000).default(100),
+};
+const snapshotExports = z.record(z.string(), z.json());
 const analysisTools = [
   ['compile_cartography_plan', 'Compile a geological or thematic statistical atlas specification into editable native layout steps, target CIM patches and backend-specific exports.', z.strictObject({ spec: cartographySpecSchema })],
   ['diff_cim', 'Compile target CIM changes and guarded compensation from two JSON definitions. Optional defaults use JSON Pointers.', cimDiffSchema],
@@ -19,6 +44,21 @@ const analysisTools = [
   ['compile_rft_fusion', 'Find eligible raster DAG segments and compile native Esri raster function templates with original sequential GP fallback.', rftFusionSchema],
   ['explain_plan', 'Estimate vector or raster output and temporary bytes and report dangerous output size or spatial-envelope blocks.', explainPlanSchema],
   ['validate_spatial_envelope', 'Check a coordinate reference system, measurement method, units and datum transformations for a spatial operation.', spatialEnvelopeSchema],
+  ['plan_project_diff', 'Compare declarations and observed APRX maps, layers, layouts and export settings using stable identities.',
+    z.strictObject({ desired: projectSnapshotSchema, current: projectSnapshotSchema })],
+  ['detect_project_drift', 'Locate manual project and cartographic changes relative to the last applied snapshot.',
+    z.strictObject({ lastApplied: projectSnapshotSchema, liveObserved: projectSnapshotSchema })],
+  ['build_project_apply_plan', 'Prepare a fingerprinted apply plan and confirmation token for high-impact changes.', projectDiffSchema],
+  ['diagnose_map_drawing', 'Rank visible layers by feature count, symbol complexity, spatial indexing and on-the-fly projection.',
+    z.strictObject({ layers: drawingLayersSchema })],
+  ['compile_cim_chart_contract', 'Validate CIMChart fields, statistic and chart-type combinations.',
+    chartContractSchema],
+  ['profile_numeric_field', 'Compute missing rate, quantiles, adjusted skewness and Tukey outliers for a numeric field.',
+    numericProfileSchema],
+  ['filter_las_points', 'Filter typed LAS points by classification, elevation and withheld status.', lasFilterSchema],
+  ['filter_bim_elements', 'Filter normalized BIM and IFC records by discipline, building and floor.', bimFilterSchema],
+  ['audit_georeferencing', 'Fit a first-order affine transform and independently test every control point with leave-one-out residuals.',
+    georeferencingAuditSchema],
 ].map(([id, description, schema]) => ({ id, description, schema, readOnly: true, local: true, localAnalysis: true,
   recovery: 'Read-only analysis; its output is a plan, evidence, or a candidate change.' }));
 
@@ -142,6 +182,54 @@ const builtins = [
     id: 'worker.catalog',
     description: 'Enumerate installed ArcPy tools and environments; does not access CURRENT.',
     readOnly: true,
+  },
+  {
+    id: 'worker.portal_status',
+    description: 'Read the active Pro Portal URL, sign-in status and ArcGIS API version from standalone Pro Python.',
+    schema: z.strictObject({}), readOnly: true,
+  },
+  {
+    id: 'worker.portal_search_readonly',
+    description: 'Search Portal content with Pro authentication or an explicit anonymous HTTPS Portal.',
+    schema: z.strictObject({ authentication: z.enum(['pro', 'anonymous']).default('pro'),
+      portalUrl: z.string().url().max(2048).optional(), text: fieldName.optional(), itemType: fieldName.optional(),
+      owner: fieldName.optional(), limit: z.number().int().min(1).max(100).default(20),
+      sort: z.enum(['title', 'created', 'modified']).default('title') })
+      .refine(a => (a.authentication === 'anonymous') === !!a.portalUrl && !!(a.text || a.itemType || a.owner),
+        'Supply structured search terms and a URL only for explicit anonymous authentication'),
+    readOnly: true,
+  },
+  {
+    id: 'worker.portal_stage_service_draft',
+    description: 'Create an offline feature service draft, staged package and ArcGIS analyzer report from explicit local APRX layers.',
+    schema: z.strictObject({ projectPath: filePath.regex(/\.aprx$/i), outputPath: filePath, mapName: fieldName,
+      layerNames: columns, serviceName: z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,119}$/),
+      offlineTarget: z.enum(['ENTERPRISE_10x', 'ENTERPRISE_11', 'ONLINE']).default('ENTERPRISE_11'),
+      summary: z.string().max(2048).optional(), tags: z.array(fieldName).max(25).optional() }),
+  },
+  {
+    id: 'worker.open_geo_query',
+    description: 'Scan local Parquet or GeoParquet using DuckDB column projection, typed predicates, bbox covering and bounded SQL aggregation.',
+    schema: z.strictObject({ ...openGeoFields, ...queryFields }), readOnly: true,
+  },
+  {
+    id: 'worker.open_geo_export',
+    description: 'Export filtered standard GeoParquet, Parquet partitions, CSV, JSON summaries or a native FileGDB with fidelity evidence.',
+    schema: z.strictObject({ ...openGeoFields, ...queryFields, outputPath: filePath,
+      format: z.enum(['geoparquet', 'parquet', 'csv', 'json', 'filegdb']).optional(),
+      partitionBy: z.array(fieldName).min(1).max(4).optional() }),
+  },
+  {
+    id: 'worker.project_snapshot',
+    description: 'Capture a saved APRX project and layer CIM renderer hashes, CRS, layout elements and optional drawing inputs.',
+    schema: z.strictObject({ inputPath: filePath.regex(/\.aprx$/i), exportSettings: snapshotExports.optional(),
+      includeDrawingCosts: z.boolean().default(false) }), readOnly: true,
+  },
+  {
+    id: 'worker.project_apply',
+    description: 'Apply guarded name, visibility, transparency or definition-query changes on a new saved APRX copy and reopen it.',
+    schema: z.strictObject({ inputPath: filePath.regex(/\.aprx$/i), outputPath: filePath.regex(/\.aprx$/i),
+      current: projectSnapshotSchema, plan: projectApplyPlanSchema, confirmationToken: z.string().optional() }),
   },
   {
     id: 'worker.workflow',
@@ -316,6 +404,7 @@ export class CapabilityRegistry {
   #entries = new Map();
 
   constructor() {
+    this.recipes = new RecipeRegistry();
     for (const [id, , description, shape, readOnly] of definitions) {
       this.register({ id, description, schema: inputSchema(id, shape), readOnly,
         native: true, verificationRead: readOnly, searchable: id !== 'list_sessions' });
@@ -324,7 +413,7 @@ export class CapabilityRegistry {
       this.register({ id, description, schema: authoringSchemas[id], readOnly: authoringReads.includes(id),
         helper: helperActions.includes(id), requiresConnectorAction: !helperActions.includes(id) });
     }
-    for (const entry of [...builtins, ...analysisTools]) this.register(entry);
+    for (const entry of [...builtins, ...analysisTools, ...this.recipes.capabilities()]) this.register(entry);
   }
 
   register(entry) {
@@ -335,7 +424,7 @@ export class CapabilityRegistry {
   get size() { return this.#entries.size; }
 
   searchEntries() {
-    return [...this.#entries.values()].map(({ id, description }) => ({ id, description }));
+    return [...this.#entries.values()].map(({ id, description, recipe, aliases }) => ({ id, description, recipe, aliases }));
   }
 
   get(id) {
@@ -367,10 +456,10 @@ export class CapabilityRegistry {
   describe(id) {
     const entry = this.get(id);
     if (!entry) throw new Error('Unknown capability; search actual runtime catalog first');
-    const { description, schema, native, readOnly, details, localAnalysis } = entry;
+    const { description, schema, native, readOnly, details, localAnalysis, recipe } = entry;
     return {
       id, description, ...(schema ? { schema: z.toJSONSchema(schema) } : {}),
-      ...(native || localAnalysis ? { readOnly } : { scope: id.startsWith('worker.') ? 'Explicit file inputs; no live CURRENT state.' : 'Explicit process + expected native context.' }),
+      ...(native || localAnalysis ? { readOnly } : { scope: id.startsWith('worker.') || recipe ? 'Explicit data inputs in standalone Pro Python.' : 'Explicit process + expected native context.' }),
       ...details, recovery: this.recovery(id),
     };
   }

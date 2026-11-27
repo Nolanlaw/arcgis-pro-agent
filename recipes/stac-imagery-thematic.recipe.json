@@ -1,0 +1,64 @@
+{
+  "id": "stac-imagery-thematic",
+  "version": "1.0.0",
+  "title": "STAC imagery thematic map",
+  "summary": "Freeze a STAC imagery asset, run a reviewed raster function template, measure raster statistics and export an editable thematic map.",
+  "aliases": [
+    "STAC 影像专题图",
+    "遥感影像 专题制图 STAC 栅格函数",
+    "STAC raster function thematic cartography"
+  ],
+  "inputContract": "stac-imagery-thematic",
+  "licenses": {
+    "pro": "Basic",
+    "extensions": ["ImageAnalyst"]
+  },
+  "permissions": [
+    "read_staged_inputs",
+    "write_new_local_outputs",
+    "read_public_stac_asset"
+  ],
+  "steps": [
+    "freeze_stac_asset",
+    "apply_rft",
+    "profile_raster",
+    "export_atlas"
+  ],
+  "outputs": [
+    {
+      "path": "thematic.tif",
+      "type": "raster"
+    },
+    {
+      "path": "raster-statistics.json",
+      "type": "report"
+    },
+    {
+      "path": "atlas.aprx",
+      "type": "aprx"
+    },
+    {
+      "path": "atlas.pdf",
+      "type": "pdf"
+    },
+    {
+      "path": "atlas.json",
+      "type": "report"
+    }
+  ],
+  "rollback": {
+    "sourceWrites": false,
+    "onFailure": "retain_new_outputs",
+    "cleanup": "inspect_then_remove_run_directory"
+  },
+  "verification": {
+    "independent": true,
+    "verifier": "verify_stac_imagery"
+  },
+  "deterministicTests": [
+    {
+      "file": "tests/project-diff-recipes-domain.test.mjs",
+      "case": "STAC recipe binds a frozen asset, RFT, raster statistics and editable map"
+    }
+  ]
+}

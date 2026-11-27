@@ -88,13 +88,13 @@ for (const group of groups) {
 
 export const searchVocabulary = Object.freeze({ intentCount: groups.length, offlineToolCount: byTool.size });
 
-function row(kind, id, description, known, installed) {
+function row(kind, id, description, known, installed, phrases = []) {
   const associations = known?.associations ?? [];
   const ioTags = unique(associations.flatMap(({ group }) => group.types));
-  const aliases = unique(associations.flatMap(({ group }) => group.terms));
+  const aliases = unique([...associations.flatMap(({ group }) => group.terms), ...phrases.flatMap(tokens)]);
   const title = kind === 'geoprocessing' ? displayName(id) : id;
   return { id, kind, title, description: description || [title, ...aliases.filter(term => han.test(term)).slice(0, 3)].join(' / '),
-    aliases, associations, ioTags, ...(kind === 'geoprocessing' && { installed }) };
+    aliases, associations, ioTags, phrases: phrases.map(normal), ...(kind === 'geoprocessing' && { installed }) };
 }
 
 function queryTerms(query) {
@@ -132,7 +132,8 @@ export class SemanticSearch {
     const tools = new Map([...byTool].map(([key, value]) => [key, value.id]));
     for (const [key, name] of installedNames) tools.set(key, name);
     const rows = [
-      ...capabilities.map(entry => row('capability', entry.id, entry.description, byCapability.get(entry.id.toLowerCase()))),
+      ...capabilities.map(entry => row(entry.recipe ? 'recipe' : 'capability', entry.id, entry.description,
+        byCapability.get(entry.id.toLowerCase()), undefined, entry.aliases)),
       ...[...tools].map(([key, name]) => row('geoprocessing', name, null, byTool.get(key), installed === null ? null : installedNames.has(key))),
     ];
     this.db.exec('BEGIN');
@@ -154,9 +155,10 @@ export class SemanticSearch {
     if (!terms.length) return [];
     const expression = terms.map(term => '"' + term + '"').join(' OR ');
     return this.find.all(expression).map(({ rowid, relevance }) => {
-      const { title, aliases, associations, ...item } = this.rows[rowid - 1];
-      const exact = normal(item.id) === text || normal(title) === text;
-      const phrase = exactPhrase(text, normal(title));
+      const { title, aliases, associations, phrases, ...item } = this.rows[rowid - 1];
+      const exact = normal(item.id) === text || normal(title) === text || phrases.includes(text);
+      const phrase = exactPhrase(text, normal(title)) || phrases.some(alias =>
+        han.test(alias) ? text.includes(alias) : exactPhrase(text, alias));
       const intent = Math.max(0, ...associations.map(({ group, rank }) =>
         (phraseStrength.get(group.key) ?? 0) * Math.max(0.43, 1 - 0.16 * rank)));
       const io = item.ioTags.filter(type => desiredTypes.has(type)).length;

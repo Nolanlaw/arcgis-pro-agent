@@ -1,0 +1,63 @@
+{
+  "id": "postgis-query-cartography",
+  "version": "1.0.0",
+  "title": "PostGIS query cartography",
+  "summary": "Freeze selected rows from an authorized read-only PostGIS relation into FileGDB and produce editable, CRS-labelled publication cartography.",
+  "aliases": [
+    "PostGIS 出图",
+    "PostGIS 查询图层 出版制图",
+    "PostGIS query layer publication map",
+    "read-only spatial database cartography"
+  ],
+  "inputContract": "postgis-query-cartography",
+  "licenses": {
+    "pro": "Basic",
+    "extensions": []
+  },
+  "permissions": [
+    "read_staged_inputs",
+    "write_new_local_outputs",
+    "read_postgis_relation"
+  ],
+  "steps": [
+    "freeze_readonly_query",
+    "export_atlas"
+  ],
+  "outputs": [
+    {
+      "path": "query.gdb/features",
+      "type": "feature_class"
+    },
+    {
+      "path": "query.json",
+      "type": "report"
+    },
+    {
+      "path": "atlas.aprx",
+      "type": "aprx"
+    },
+    {
+      "path": "atlas.pdf",
+      "type": "pdf"
+    },
+    {
+      "path": "atlas.json",
+      "type": "report"
+    }
+  ],
+  "rollback": {
+    "sourceWrites": false,
+    "onFailure": "retain_new_outputs",
+    "cleanup": "inspect_then_remove_run_directory"
+  },
+  "verification": {
+    "independent": true,
+    "verifier": "verify_postgis_cartography"
+  },
+  "deterministicTests": [
+    {
+      "file": "tests/project-diff-recipes-domain.test.mjs",
+      "case": "PostGIS recipe freezes a typed read-only query and verifies its declared artifacts"
+    }
+  ]
+}

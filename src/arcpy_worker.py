@@ -70,6 +70,26 @@ def run_request(arcpy, workspace_root, request_path, request, worker_temp, *, sc
             result["install"] = arcpy.GetInstallInfo()
             result["tools"] = sorted(arcpy.ListTools())
             result["environments"] = arcpy.ListEnvironments()
+        elif mode in ("portal_status", "portal_search_readonly", "portal_stage_service_draft"):
+            from portal_bridge import portal_whoami_status, portal_search_readonly, portal_stage_service_draft
+            if mode == "portal_status":
+                result.update(portal_whoami_status(arcpy))
+            elif mode == "portal_search_readonly":
+                result.update(portal_search_readonly(request))
+            else:
+                result.update(portal_stage_service_draft(arcpy, request, acl, worker_temp))
+        elif mode in ("open_geo_query", "open_geo_export"):
+            from open_geo_coprocessor import run_open_geo
+            result.update(run_open_geo(request, acl, arcpy=arcpy, scratch=worker_temp))
+        elif mode in ("project_snapshot", "project_apply"):
+            from core.project_snapshot import project_snapshot, project_apply
+            handler = project_snapshot if mode == "project_snapshot" else project_apply
+            result.update(handler(arcpy, request, acl, worker_temp))
+        elif mode == "recipe":
+            from core.recipe_native import run_recipe
+            if request["outputPath"] != request["recipe"]["parameters"]["outputPath"]:
+                raise ValueError("Recipe output differs from the admitted job destination")
+            result.update(run_recipe(arcpy, workspace_root, request["recipe"], acl))
         elif mode == 'workflow':
             from gp_workflow import run_workflow, WorkflowFailure
             try:
@@ -233,12 +253,14 @@ def run_request(arcpy, workspace_root, request_path, request, worker_temp, *, sc
             result["script_result"] = namespace.get("RESULT", None)
         else:
             raise ValueError("Unknown worker mode")
-        result["execution_status"] = "succeeded"
+        analysis_failed = mode in ("portal_stage_service_draft", "recipe") and result["verification_status"] == "failed"
+        result["execution_status"] = "failed" if analysis_failed else "succeeded"
         if acl.warnings:
             result["mountWarnings"] = sorted(acl.warnings)
         # ArcPy's process-global messages can refer to the previous operation
         # when a metadata read does not invoke geoprocessing.
-        metadata = mode in ('catalog', 'extensions', 'describe', 'dataset_schema', 'command_catalog')
+        metadata = mode in ('catalog', 'extensions', 'describe', 'dataset_schema', 'command_catalog',
+                            'portal_status', 'portal_search_readonly', 'open_geo_query', 'project_snapshot')
         result['messages'] = '' if pure_model or (scratch_workspace is not None and metadata) else arcpy.GetMessages()
         result['warning_count'] = 0 if not result['messages'] else len([line for line in arcpy.GetMessages(1).splitlines() if line.strip()])
     except BaseException as exc:

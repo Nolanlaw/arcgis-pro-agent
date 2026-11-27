@@ -1,0 +1,60 @@
+{
+  "id": "drillhole-section-atlas",
+  "version": "1.0.0",
+  "title": "Drillhole section atlas",
+  "summary": "Import drillhole tables, desurvey in three dimensions by minimum curvature, project finite cross sections and deliver an editable geological atlas.",
+  "aliases": [
+    "钻孔剖面图册",
+    "钻孔最小曲率 地质剖面图册",
+    "borehole cross section atlas",
+    "drillhole geological atlas"
+  ],
+  "inputContract": "drillhole-section-atlas",
+  "licenses": {
+    "pro": "Basic",
+    "extensions": []
+  },
+  "permissions": [
+    "read_staged_inputs",
+    "write_new_local_outputs"
+  ],
+  "steps": [
+    "drillhole_intake",
+    "drillhole_trace",
+    "project_sections",
+    "export_atlas"
+  ],
+  "outputs": [
+    {
+      "path": "atlas.aprx",
+      "type": "aprx"
+    },
+    {
+      "path": "atlas.pdf",
+      "type": "pdf"
+    },
+    {
+      "path": "atlas.json",
+      "type": "report"
+    },
+    {
+      "path": "trace/geometry.json",
+      "type": "report"
+    }
+  ],
+  "rollback": {
+    "sourceWrites": false,
+    "onFailure": "retain_new_outputs",
+    "cleanup": "inspect_then_remove_run_directory"
+  },
+  "verification": {
+    "independent": true,
+    "verifier": "verify_drillhole_atlas"
+  },
+  "deterministicTests": [
+    {
+      "file": "tests/project-diff-recipes-domain.test.mjs",
+      "case": "drillhole recipe compiles and declares an independently checkable atlas"
+    }
+  ]
+}
