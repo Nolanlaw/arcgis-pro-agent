@@ -11,6 +11,7 @@ import runpy
 import sys
 import traceback
 import tempfile
+from core.mount_acl import MountACL
 
 
 def resolve_workspace_root(request_path, *, declared_root=None):
@@ -55,11 +56,16 @@ def failed_result():
     return {"execution_status": "failed", "verification_status": "unverified", "persistence_status": "unverified"}
 
 
-def run_request(arcpy, workspace_root, request_path, request, worker_temp, *, scratch_workspace=None):
+def run_request(arcpy, workspace_root, request_path, request, worker_temp, *, scratch_workspace=None, acl=None):
     result = {**failed_result(), "temporary_workspace": str(worker_temp)}
     mode = request["mode"]
     pure_model = arcpy is None
     try:
+        acl = acl if acl is not None else MountACL(workspace_root)
+        acl.validate_writes(request)
+        for key in ("inputPath", "resultPath"):
+            if request.get(key):
+                request[key] = str(acl.check(request[key]))
         if mode == "catalog":
             result["install"] = arcpy.GetInstallInfo()
             result["tools"] = sorted(arcpy.ListTools())
@@ -82,7 +88,7 @@ def run_request(arcpy, workspace_root, request_path, request, worker_temp, *, sc
         elif mode in ('gp','command_catalog'):
             from runtime_tools import run_gp, command_catalog
             if mode == 'gp':
-                result.update(run_gp(arcpy, workspace_root, request, scratch_workspace=scratch_workspace))
+                result.update(run_gp(arcpy, workspace_root, request, scratch_workspace=scratch_workspace, acl=acl))
             else:
                 result.update(command_catalog(arcpy, request.get('query', ''), request.get('limit', 100)))
         elif mode == "extensions":
@@ -112,8 +118,8 @@ def run_request(arcpy, workspace_root, request_path, request, worker_temp, *, sc
             result['parameterOrder'] = 'Build positional arguments by callIndex; derived outputs have no callable argument. Read result values by resultIndex.'
         elif mode in ("toolbox_catalog", "toolbox_run"):
             from drillholes import sha
-            toolbox = Path(request["toolboxPath"]).resolve()
-            if not toolbox.is_relative_to(workspace_root) or toolbox.suffix.lower() not in ('.pyt', '.tbx', '.atbx'):
+            toolbox = acl.check(request["toolboxPath"], workspace_only=True)
+            if toolbox.suffix.lower() not in ('.pyt', '.tbx', '.atbx'):
                 raise ValueError('Toolbox must be a staged project-local file')
             if not request.get('inputDigests') or sha(toolbox) != request['inputDigests'][0]['sha256']:
                 raise ValueError('SOURCE_DRIFT: reviewed toolbox changed')
@@ -136,8 +142,8 @@ def run_request(arcpy, workspace_root, request_path, request, worker_temp, *, sc
                 name = request['tool']
                 if name not in names:
                     raise ValueError('Tool was not present in the imported toolbox')
-                output = Path(request['outputPath']).resolve()
-                if not output.is_relative_to(workspace_root) or output.exists() or arcpy.Exists(str(output)):
+                output = acl.check(request['outputPath'], write=True)
+                if output.exists() or arcpy.Exists(str(output)):
                     raise ValueError('Toolbox output must be a new staged dataset')
                 scratch = workspace_root / 'workspace' / 'scratch' / request_path.stem
                 scratch.mkdir(parents=True, exist_ok=False)
@@ -151,6 +157,8 @@ def run_request(arcpy, workspace_root, request_path, request, worker_temp, *, sc
                 result['note'] = 'Output exists; independently verify content. Reviewed toolbox code is not sandboxed.'
         elif mode in ("reproject", "geometry_audit"):
             from spatial import reproject_checked, geometry_audit
+            key = "outputPath" if mode == "reproject" else "reportPath"
+            request[key] = str(acl.check(request[key], write=True))
             result.update(reproject_checked(arcpy, request) if mode == "reproject" else geometry_audit(arcpy, request))
         elif mode in ("drillhole_intake", "drillhole_trace", "batch_layout", "section_book", "section", "contacts", "geology_model", "real_mine", "model_section"):
             from drillholes import intake_package, generate_geometry, sha
@@ -183,13 +191,17 @@ def run_request(arcpy, workspace_root, request_path, request, worker_temp, *, sc
         elif mode == "verify":
             checks = []
             for spec in request["checks"]:
-                path = spec["path"]
-                actual = {"path": path, "exists": arcpy.Exists(path)}
+                path = str(acl.check(spec["path"]))
+                actual = {"path": spec["path"], "exists": arcpy.Exists(path)}
                 if Path(path).suffix.lower() == '.shp':
                     # A cancelled tool may leave sidecars even without a readable
                     # feature class. Inventory only this declared output's group.
                     components = [Path(path).with_suffix(ext) for ext in ['.shp','.shx','.dbf','.prj','.cpg','.sbn','.sbx','.shp.xml']]
-                    actual['physical_components'] = [{'path':str(f),'bytes':f.stat().st_size} for f in components if f.is_file()]
+                    actual['physical_components'] = []
+                    for component in components:
+                        if component.is_file():
+                            physical = acl.check(component, format_of=Path(path))
+                            actual['physical_components'].append({'path': str(physical), 'bytes': physical.stat().st_size})
                 if actual["exists"]:
                     d = arcpy.Describe(path)
                     if hasattr(d, "spatialReference"):
@@ -209,9 +221,12 @@ def run_request(arcpy, workspace_root, request_path, request, worker_temp, *, sc
             result["verification_status"] = "passed" if checks and all(c["passed"] is True for c in checks) else "partial" if any(c["passed"] is True for c in checks) else "failed" if any(c["passed"] is False for c in checks) else "unverified"
             result["persistence_status"] = "readback_verified" if checks and all(c["exists"] for c in checks) else "partial"
         elif mode == "script":
-            script = Path(request["scriptPath"]).resolve()
-            if not script.is_relative_to(workspace_root):
-                raise ValueError("Script must be inside this task project")
+            try:
+                script = acl.check(request["scriptPath"], workspace_only=True)
+            except ValueError as exc:
+                if str(exc).startswith("MOUNT_READ_DENIED:"):
+                    raise ValueError("Script must be inside this task project") from exc
+                raise
             # This is scope discipline, not a sandbox for Python code.
             namespace = runpy.run_path(str(script), init_globals={"TASK": request, "arcpy": arcpy})
             result["outputs"] = namespace.get("OUTPUTS", [])
@@ -219,6 +234,8 @@ def run_request(arcpy, workspace_root, request_path, request, worker_temp, *, sc
         else:
             raise ValueError("Unknown worker mode")
         result["execution_status"] = "succeeded"
+        if acl.warnings:
+            result["mountWarnings"] = sorted(acl.warnings)
         # ArcPy's process-global messages can refer to the previous operation
         # when a metadata read does not invoke geoprocessing.
         metadata = mode in ('catalog', 'extensions', 'describe', 'dataset_schema', 'command_catalog')
@@ -244,6 +261,8 @@ def main():
     result = failed_result()
     try:
         workspace_root = resolve_workspace_root(request_path)
+        acl = MountACL(workspace_root)
+        acl.validate_writes(request)
         # Set temp before initializing ArcPy or any of its native libraries.
         with task_temp(request_path) as worker_temp:
             result["temporary_workspace"] = str(worker_temp)
@@ -252,7 +271,7 @@ def main():
                 import arcpy
                 arcpy.env.overwriteOutput = False
                 arcpy.env.scratchWorkspace = str(worker_temp)
-            result = run_request(arcpy, workspace_root, request_path, request, worker_temp)
+            result = run_request(arcpy, workspace_root, request_path, request, worker_temp, acl=acl)
     except BaseException as exc:
         result["error"] = str(exc)
         result["traceback"] = traceback.format_exc()

@@ -1,6 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import * as z from 'zod/v4';
+import { datasetContainerPath, localPath } from './core/mounts.mjs';
+
+export { datasetContainerPath } from './core/mounts.mjs';
 
 const scalar = z.union([z.string(), z.number().finite(), z.boolean(), z.null()]);
 const parameter = z.lazy(() => z.union([
@@ -31,6 +34,7 @@ export const gpRequestSchema = z.strictObject({
   }).optional()
 }).superRefine((v,ctx)=>{
   if(v.executionMode==='create'&&!v.outputPath&&!v.outputPaths?.length)ctx.addIssue({code:'custom',message:'create requires an explicit outputPath or outputPaths'});
+  if(v.executionMode==='query'&&(v.outputPath||v.outputPaths?.length))ctx.addIssue({code:'custom',message:'query cannot declare file outputs'});
   if(v.executionMode==='in_place'&&(!v.confirmInPlace||!v.inPlacePaths?.length))ctx.addIssue({code:'custom',message:'in_place requires confirmInPlace:true and explicit working-copy targets'});
   if(v.executionMode!=='in_place'&&(v.inPlacePaths?.length||v.confirmInPlace))ctx.addIssue({code:'custom',message:'Working-copy mutation targets require in_place mode'});
 });
@@ -45,73 +49,72 @@ function strings(value, out = []) {
   }
   return out;
 }
-const pathKey = p => path.resolve(p).toLowerCase();
-const absolute = s => path.isAbsolute(s)||/^[a-z]:[\\/]|^\\\\/i.test(s);
+const pathKey = p => process.platform === 'win32' ? p.toLowerCase() : p;
+const absolute = s => path.isAbsolute(s)||/^[a-z]:|^[\\/]{2}/i.test(s);
 const constructors = new Set(['createfilegdb_management','createfolder_management','createfeatureclass_management','createtable_management','createfeaturedataset_management','createmobilegdb_management','createrasterdataset_management','createsqlitedatabase_management','createfileknowledgegraph_kg']);
+const queryTools = /^(?:getcount|getrasterproperties|getcellvalue)(?:_management)?$/i;
 
-export function datasetContainerPath(value) {
-  const resolved = path.resolve(value);
-  const { root } = path.parse(resolved);
-  const parts = resolved.slice(root.length).split(path.sep);
-  const container = parts.findIndex(part => /\.(gdb|geodatabase)$/i.test(part));
-  return container < 0 ? resolved : path.join(root, ...parts.slice(0, container + 1));
+export const isGpQuery = args => args.executionMode === 'query' && queryTools.test(args.tool) &&
+  !args.outputPath && !args.outputPaths?.length && !args.inPlacePaths?.length && !args.confirmInPlace;
+
+export async function admitGpPaths(acl, args, { checkMode = true } = {}) {
+  if (checkMode && args.executionMode === 'query' && !isGpQuery(args)) throw Error('READ_ONLY_REQUIRED: query requires an admitted scalar GP tool without file outputs');
+  const leaves = strings(args.parameters).flatMap(value => value.split(';').map(part => part.trim().replace(/^["']|["']$/g, ''))).filter(Boolean);
+  const outputs = [...new Set([...(args.outputPath ? [args.outputPath] : []), ...(args.outputPaths ?? [])])];
+  const key = value => pathKey(path.resolve(acl.workspace.declaredPath, value));
+  const sources = new Set(), resources = new Set(args.resources ?? []);
+  const outputKeys = new Set(outputs.map(key));
+  const location = constructors.has(args.tool.toLowerCase()) && typeof args.parameters[0] === 'string' &&
+    typeof args.parameters[1] === 'string' ? args.parameters[0] : null;
+  for (const output of outputs) {
+    const target = acl.check(output, { write: true }).path;
+    const assembled = location && key(path.join(location, localPath(args.parameters[1]))) === key(output);
+    if (!leaves.some(leaf => key(leaf) === key(output)) && !assembled) throw Error('Declared outputPath must occur in explicit GP parameters');
+    if (await fs.stat(target).then(() => true, error => {
+      if (['ENOENT', 'ENOTDIR'].includes(error.code)) return false;
+      throw error;
+    })) throw Error('GP output already exists; declare a new output');
+    resources.add(target);
+  }
+  if (location) resources.add(acl.check(location, { write: true, directory: true }).path);
+  for (const item of leaves) {
+    const pathLike = absolute(item) || /[\\/]/.test(item) || path.extname(item) !== '';
+    if (!pathLike) continue;
+    // Absolute ArcGIS dataset paths may name nonphysical members of a GDB/SDE.
+    // Relative names can also be non-path GP strings. Admit existing files or
+    // physical containers as inputs after validating the spelling either way.
+    localPath(item);
+    if (outputKeys.has(key(item)) || (location && key(location) === key(item))) continue;
+    if (!absolute(item)) {
+      const relative = datasetContainerPath(path.resolve(acl.workspace.declaredPath, item));
+      if (!await fs.lstat(relative).then(() => true, error => {
+        if (['ENOENT', 'ENOTDIR'].includes(error.code)) return false;
+        throw error;
+      })) continue;
+    }
+    let resolved;
+    try { ({ path: resolved } = acl.check(item)); }
+    catch (error) {
+      if (!error.message.startsWith('MOUNT_READ_DENIED: path is outside')) throw error;
+      throw Error('MOUNT_READ_DENIED: Stage absolute file arguments inside this project or an admitted mount: ' + item, { cause: error });
+    }
+    sources.add(item); resources.add(resolved); resources.add(datasetContainerPath(resolved));
+  }
+  for (const key of ['snapRaster', 'mask']) if (args.environment?.[key]) {
+    const source = args.environment[key];
+    resources.add(acl.check(source).path); sources.add(source);
+  }
+  for (const item of args.inPlacePaths ?? []) {
+    const { path: resolved } = acl.inPlace(item);
+    if (!leaves.some(leaf => key(leaf) === key(item))) throw Error('In-place target must occur in explicit GP parameters');
+    sources.add(item); resources.add(resolved);
+  }
+  return { sources: [...sources], resources: [...resources] };
 }
 
-// Validate future output ancestors too: a staged spelling must not follow a
-// junction into another project. GDB feature classes use their containing GDB.
 export async function prepareGp(engine, args) {
   if(/^Project_management$/i.test(args.tool))throw Error('USE_CHECKED_REPROJECT: use worker.reproject with explicit datum handling');
-  const root=engine.root, outputs=[...new Set([...(args.outputPath?[args.outputPath]:[]),...(args.outputPaths??[])])];
-  const leaves=strings(args.parameters);
-  const location=constructors.has(args.tool.toLowerCase())&&typeof args.parameters[0]==='string'&&typeof args.parameters[1]==='string'?path.resolve(args.parameters[0]):null;
-  const sources=new Set(), files=new Set(), resources=new Set(args.resources??[]);
-  const checked = async value => {
-    const target=path.resolve(value);
-    if(!engine.inside(target))throw Error('Stage absolute file arguments inside this project');
-    let ancestor=target;
-    for(;;){
-      try{const real=await fs.realpath(ancestor);if(real!==root&&!engine.inside(real))throw Error('GP path resolves outside this project');return target;}
-      catch(e){if(e.code!=='ENOENT'&&e.code!=='ENOTDIR')throw e;const parent=path.dirname(ancestor);if(parent===ancestor)throw e;ancestor=parent;}
-    }
-  };
-  for(const output of outputs){
-    await checked(output);
-    const assembled=location&&pathKey(path.join(location,args.parameters[1]))===pathKey(output);
-    if(!leaves.some(p=>pathKey(p)===pathKey(output))&&!assembled)throw Error('Declared outputPath must occur in explicit GP parameters');
-    try{await fs.stat(output);throw Error('GP output already exists; declare a new output');}catch(e){if(e.code!=='ENOENT'&&e.code!=='ENOTDIR')throw e;}
-    resources.add(output);
-  }
-  for(const value of leaves)for(const part of value.split(';')){
-    const item=part.trim().replace(/^["']|["']$/g,'');
-    if(absolute(item)){
-      const target=await checked(item);
-      if(!outputs.some(p=>pathKey(p)===pathKey(target))&&(!location||pathKey(target)!==pathKey(location)))sources.add(target);
-      resources.add(target);
-    }
-  }
-  for(const key of ['snapRaster','mask'])if(args.environment?.[key]){const p=await checked(args.environment[key]);sources.add(p);resources.add(p);}
-  for(const p of args.inPlacePaths??[]){
-    const target=await checked(p),rel=path.relative(path.join(root,'workspace'),target);
-    if(!rel||rel.startsWith('..')||path.isAbsolute(rel))throw Error('In-place targets must be explicit workspace working copies');
-    if(!leaves.some(p=>pathKey(p)===pathKey(target)))throw Error('In-place target must occur in explicit GP parameters');
-    sources.add(target); resources.add(target);
-  }
-  const gather=async current=>{
-    const real=await fs.realpath(current);
-    if(!engine.inside(real))throw Error('GP input resolves outside this project');
-    const stat=await fs.stat(real);
-    if(stat.isDirectory())for(const name of (await fs.readdir(real)).sort()){if(!name.toLowerCase().endsWith('.lock'))await gather(path.join(real,name));}
-    else files.add(real);
-  };
-  for(const input of sources){
-    const source=datasetContainerPath(input);
-    if(source!==input)resources.add(source);
-    await gather(source);
-    if(path.extname(source).toLowerCase()==='.shp')for(const ext of ['.shx','.dbf','.prj','.cpg']){
-      try{await gather(source.slice(0,-4)+ext);}catch(e){if(e.code!=='ENOENT')throw e;}
-    }
-  }
-  args.inputDigests=[];
-  for(const file of [...files].sort())args.inputDigests.push({path:file,sha256:await engine.fileDigest(file)});
-  args.resources=[...resources];
+  const { sources, resources } = await admitGpPaths(engine.mounts, args);
+  args.resources = resources;
+  return sources;
 }

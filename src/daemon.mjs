@@ -1,10 +1,12 @@
 import net from 'node:net';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { Engine, supportedProtocols } from './engine.mjs';
+import { Engine, supportedProtocols, ArtifactStore, compactPayload, inlineBudget } from './engine.mjs';
 import { resolveRuntimePaths, ROOT } from './client.mjs';
 
 const paths = resolveRuntimePaths(ROOT);
+const artifacts = new ArtifactStore(paths.stateDir);
+const inlineBudgetBytes = inlineBudget();
 await fs.mkdir(path.join(paths.stateDir, 'receipts'), { recursive: true });
 // Windows named-pipe binding is exclusive and the OS releases it on process exit.
 // Claim it before opening/recovering the job database. Legacy daemon.lock files
@@ -19,10 +21,16 @@ const server = net.createServer(socket => {
     const end = buffer.indexOf('\n'); if (end < 0) return; handled = true;
     let request;
     try {
-      request = JSON.parse(buffer.slice(0, end)); const a = request.args ?? {}; let result;
-      switch (request.action) {
+      request = JSON.parse(buffer.slice(0, end));
+      const formatted = request.action === 'mcp_tool' || request.action === 'mcp_resource';
+      const action = formatted ? request.args.action : request.action;
+      const a = (formatted ? request.args.input : request.args) ?? {};
+      let result;
+      switch (action) {
         case 'status': result = { pid: process.pid, activeJobs: [...engine.active.keys()], queued: engine.queuedCount(), protocol: supportedProtocols[0], supportedProtocols,
-          stateDir: paths.stateDir, installRoot: paths.installRoot, workspaceRoot: paths.workspaceRoot }; break;
+          stateDir: paths.stateDir, installRoot: paths.installRoot, workspaceRoot: paths.workspaceRoot,
+          configPath: paths.configPath, mcpProtocol: '2026-07-28' }; break;
+        case 'capability_catalog': result = engine.capabilityCatalog(); break;
         case 'discover_instances': result = await engine.discover(); break;
         case 'inspect_context': result = await engine.context(a); break;
         case 'search_capabilities': result = engine.search(a.query, a.limit); break;
@@ -32,15 +40,19 @@ const server = net.createServer(socket => {
         case 'start_job': case 'execute_workflow': result = engine.start(a); break;
         case 'get_job': case 'inspect_artifacts': result = engine.get(a.jobId); break;
         case 'get_job_progress': result = await engine.progress(a.jobId,a.afterSequence,a.limit); break;
+        case 'read_capability': result = await engine.readCapability(a); break;
+        case 'execute_operation': result = await engine.executeOperation(a); break;
+        case 'operation_wait_state': result = engine.journal.operationState(a.operationKey); break;
         case 'cancel_job': result = await engine.cancel(a.jobId); break;
         case 'reconcile_outcome': result = engine.reconcileOutcome(a); break;
         case 'lookup_operation': result = engine.lookupOperation(a.operationKey); break;
         case 'shutdown':
-          if (engine.active.size || engine.queuedCount()) throw new Error('Jobs remain active/queued; wait or cancel before shutdown');
+          if (engine.active.size || engine.pendingStarts.size || engine.queuedCount()) throw new Error('Jobs remain active/queued; wait or cancel before shutdown');
           server.close(); await engine.close(); result = { stopped: true };
           break;
         default: throw new Error('Unknown companion action');
       }
+      if (formatted) result = await compactPayload(action, result ?? { found: false }, artifacts, inlineBudgetBytes);
       socket.end(JSON.stringify({ id: request.id, result }) + '\n');
     } catch (e) { socket.end(JSON.stringify({ id: request?.id ?? null, error: e.message }) + '\n'); }
   });

@@ -6,17 +6,28 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { bridge } from '../vendor/arcgis-pro-mcp/bridge.mjs';
 import { listSessions } from '../vendor/arcgis-pro-mcp/server.mjs';
 import {UIAClient} from './uia_client.mjs';
-import { prepareGp } from './gp_contract.mjs';
+import { admitGpPaths, isGpQuery, prepareGp } from './gp_contract.mjs';
 import { CapabilityRegistry } from './core/capability_registry.mjs';
 import { JournalStore, notStarted, unknownOutcome } from './core/journal_store.mjs';
 import { negotiateConnectorHandshake } from './core/protocol.mjs';
 import { WorkerSupervisor } from './core/worker_supervisor.mjs';
+import { datasetContainerPath, loadMounts } from './core/mounts.mjs';
+import { evidencePolicy, evidenceReceipt, fileSha256, fingerprintInputs } from './core/evidence_tiers.mjs';
+import { assessSemanticsTransfer } from './core/semantics_contract.mjs';
 
 export { supportedProtocols } from './core/protocol.mjs';
+export { ArtifactStore } from './core/artifact_store.mjs';
+export { compactPayload, inlineBudget } from './mcp_result.mjs';
 
 export const canonical = value => JSON.stringify(value, (_, v) => v && !Array.isArray(v) && typeof v === 'object' ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b))) : v);
 const digest = value => crypto.createHash('sha256').update(canonical(value)).digest('hex');
 const now = () => new Date().toISOString();
+const terminal = new Set(['completed', 'failed', 'cancelled', 'outcome_unknown']);
+const frozenFileTransfers = new Set(['worker.reproject', 'worker.schema_clone', 'worker.workflow',
+  'worker.topology_audit', 'worker.gp', 'run_gp_generic', 'run_geoprocessing', 'export_features']);
+const nativeDataWrites = new Set(['save_edits', 'edit_feature_batch', 'create_feature', 'update_attributes']);
+const aclInputKeys = ['inputPath', 'resultPath'];
+const stagedWriteKeys = ['outputPath', 'reportPath', 'expectedOutputPath'];
 class CancelledBeforeDispatch extends Error {}
 export class Engine {
   constructor(root, options = {}) {
@@ -28,6 +39,8 @@ export class Engine {
     this.invoke = invoke; this.sessions = sessions;
     this.uia = uia ?? new UIAClient(this.installRoot);
     this.active = new Map(); this.pumping = false;
+    this.pendingStarts = new Map();
+    this.mounts = loadMounts({ ...this, mounts: options.mounts, config: options.config });
     this.capabilities = options.capabilityRegistry ?? new CapabilityRegistry();
     this.journal = new JournalStore(this.stateDir, {
       workspaceRoot: this.workspaceRoot, recover, isReadOnly: (id, args) => this.capabilities.isReadOnly(id, args),
@@ -129,29 +142,79 @@ export class Engine {
     return { capabilities: matches, geoprocessing: tools, installedToolCount: catalog?.tools?.length ?? null, catalogStatus: this.catalogStatus,
       note: catalog ? 'GP names from installed Pro; describe selected tools before calling run_gp_generic.' : 'Run worker.catalog once to discover installed GP tools.' };
   }
+  capabilityCatalog() {
+    return { capabilities: this.capabilities.search([], Infinity), installedToolCount: this.catalog?.tools?.length ?? null,
+      catalogStatus: this.catalogStatus };
+  }
   async describe(id) { return this.capabilities.describe(id); }
   recovery(id) { return this.capabilities.recovery(id); }
-  async prepare({ capabilityId, arguments: args = {}, checks = [], authorizationScope }, { observedContext = null } = {}) {
+  operationIntent({ capabilityId, arguments: args = {}, checks = [], authorizationScope, evidenceTier, strictHash, semantics }) {
     if (typeof authorizationScope !== 'string' || !authorizationScope.trim()) throw new Error('Current task authorization scope required');
-    const capability = this.capabilities.get(capabilityId);
+    if (!Array.isArray(checks)) throw Error('INVALID_REQUEST: checks must be an array');
     args = structuredClone(this.capabilities.parse(capabilityId, args));
+    return { capabilityId, args, checks, authorizationScope, evidenceTier: evidencePolicy(evidenceTier, strictHash),
+      ...(semantics !== undefined && { semantics }) };
+  }
+  checkWrites(capabilityId, args, context) {
+    const writes = new Map();
+    const add = (value, inPlace = false) => {
+      if (!value) return;
+      const verified = inPlace ? this.mounts.inPlace(value) : this.mounts.check(value, { write: true });
+      writes.set(value, verified.path);
+    };
+    for (const key of stagedWriteKeys) add(args[key]);
+    for (const value of args.outputPaths ?? []) add(value);
+    for (const value of args.inPlacePaths ?? []) add(value, true);
+    if (context?.state && this.mounts.mounts.length) {
+      if (capabilityId === 'save_project' && path.isAbsolute(context.state.projectPath ?? '')) add(context.state.projectPath);
+      if (nativeDataWrites.has(capabilityId)) {
+        for (const target of [...(context.state.targets ?? []), ...(context.state.layers ?? []), ...(context.state.tables ?? [])]) {
+          const uri = target.identity?.uri ?? target.uri;
+          const source = target.source?.sourcePath;
+          if (source && (capabilityId === 'save_edits' || uri === args.layerUri) && path.isAbsolute(source)) add(source);
+        }
+      }
+    }
+    return [...writes].map(([path, real]) => ({ path, real }));
+  }
+  async prepare(request, options) {
+    const payload = await this.plan(this.operationIntent(request), options);
+    const { input_evidence, ...semanticPayload } = payload;
+    // Timings and correlation IDs describe an observed attempt, independent of its intent.
+    const { context } = payload;
+    const hash = digest({ ...semanticPayload, context: context ? { fingerprint: context.fingerprint, state: context.state } : null });
+    const id = crypto.randomUUID();
+    this.journal.addOperation(id, hash, payload);
+    return { preparedId: id, hash, ...payload };
+  }
+  async plan(intent, { observedContext = null } = {}) {
+    const { capabilityId, checks, authorizationScope, evidenceTier } = intent;
+    const capability = this.capabilities.get(capabilityId);
+    const args = structuredClone(intent.args);
+    const sources = new Set(), mountWarnings = new Set(), pinned = new Set();
+    const input = (filename, workspaceOnly = false) => {
+      const admitted = this.mounts.check(filename, { workspaceOnly });
+      if (admitted.warning) mountWarnings.add(admitted.warning);
+      sources.add(filename);
+      return admitted.path;
+    };
+    delete args.inputDigests;
+    this.checkWrites(capabilityId, args, null);
     if (capabilityId === 'open_project') {
-      args.projectPath=await fs.realpath(args.projectPath);
-      if(!this.inside(args.projectPath)||path.extname(args.projectPath).toLowerCase()!=='.aprx')throw Error('Stage the APRX inside this project');
+      args.projectPath=input(args.projectPath, true);
+      if(path.extname(args.projectPath).toLowerCase()!=='.aprx')throw Error('Stage the APRX inside this project');
       const info=await fs.stat(args.projectPath);
       if(!info.isFile()||info.size>128*1024*1024)throw Error('Use a staged APRX file no larger than128MiB');
-      args.projectDigest=await this.fileDigest(args.projectPath);
-      args.inputDigests=[{path:args.projectPath,sha256:args.projectDigest}];
+      pinned.add(args.projectPath);
     }
     if (capabilityId === 'edit_feature_batch') {
       args.objectIds = args.updates.map(row=>row.objectId);
       if (new Set(args.objectIds).size !== args.objectIds.length) throw new Error('Duplicate object IDs in edit batch');
       for (const row of args.updates) for (const field of Object.keys(row.values)) if (!(field in row.expectedValues)) throw new Error('Each changed field requires an expected value');
     }
-    if(capabilityId==='add_table'&&!this.inside(args.path))throw new Error('Stage standalone tables inside this project');
+    if(capabilityId==='add_table') args.path = input(args.path);
     if(capabilityId.startsWith('knowledge_')&&args.path){
-      args.path=await fs.realpath(args.path);
-      if(!this.inside(args.path))throw Error('Stage the local knowledge graph inside this project');
+      args.path=input(args.path, true);
     }
     if(capabilityId==='run_gp_generic') {
       args.targetLayerUris=[...new Set([...(args.targetLayerUris??[]),...(args.parameters??[]).filter(p=>p?.layerUri).map(p=>p.layerUri)])];
@@ -160,7 +223,7 @@ export class Engine {
     if (['worker.raster_statistics','worker.dataset_schema','worker.schema_clone','worker.topology_audit','worker.workflow'].includes(capabilityId)) {
       let inputs = [args.inputPath];
       if (capabilityId === 'worker.workflow') {
-        if (!this.inside(args.specPath)) throw new Error('Stage the workflow specification inside this project');
+        args.specPath = input(args.specPath);
         const specification = JSON.parse(await fs.readFile(args.specPath,'utf8'));
         if (!specification.inputs || typeof specification.inputs !== 'object' || Array.isArray(specification.inputs)) throw new Error('Workflow inputs must be a named object');
         inputs = [args.specPath,...Object.values(specification.inputs)];
@@ -168,26 +231,13 @@ export class Engine {
           for (const key of ['mask','snapRaster']) if (environment && Object.hasOwn(environment,key)) inputs.push(environment[key]);
         }
       }
-      const files = [];
-      const gather = async current => {
-        const real = await fs.realpath(current);
-        if (!this.inside(real)) throw new Error('Workflow input resolves outside this project');
-        const stat = await fs.stat(real);
-        if (stat.isDirectory()) { for (const name of (await fs.readdir(real)).sort()) if (!name.endsWith('.lock')) await gather(path.join(real,name)); }
-        else files.push(real);
-      };
-      for (const input of inputs) {
-        if (typeof input !== 'string' || !this.inside(input)) throw new Error('Stage workflow inputs inside this project');
-        let source = path.resolve(input);
-        const parts = source.split(path.sep); const gdb = parts.findIndex(p => p.toLowerCase().endsWith('.gdb'));
-        if (gdb >= 0) source = parts.slice(0, gdb + 1).join(path.sep);
-        await gather(source);
-        if (gdb < 0 && path.extname(source).toLowerCase() === '.shp') {
-          for (const ext of ['.shx','.dbf','.prj','.cpg']) { const side = source.slice(0,-4)+ext; try { await gather(side); } catch(error) { if(error.code!=='ENOENT') throw error; } }
+      for (const filename of inputs) {
+        try { input(filename); }
+        catch (error) {
+          if (!error.message.startsWith('MOUNT_READ_DENIED:')) throw error;
+          throw Error('MOUNT_READ_DENIED: Stage workflow inputs inside this project or an admitted mount: ' + filename, { cause: error });
         }
       }
-      args.inputDigests = [];
-      for (const file of [...new Set(files)]) args.inputDigests.push({path:file,sha256:await this.fileDigest(file)});
     }
     if (['worker.drillhole_intake','worker.drillhole_trace','worker.batch_layout','worker.section_book','worker.section','worker.contacts','worker.geology_model','worker.real_mine','worker.model_section','worker.toolbox_catalog','worker.toolbox_run','worker.model_create','worker.model_inspect'].includes(capabilityId)) {
       let files = capabilityId === 'worker.drillhole_intake' ? Object.values(args.paths ?? {workbook:args.workbook}) : capabilityId === 'worker.drillhole_trace' ? [args.receiptPath] : ['worker.section','worker.contacts'].includes(capabilityId) ? [args.geometryPath] : ['worker.geology_model','worker.model_section'].includes(capabilityId) ? [args.modelPath] : ['worker.toolbox_catalog','worker.toolbox_run'].includes(capabilityId) ? [args.toolboxPath] : [args.projectPath,args.geometryPath];
@@ -195,8 +245,7 @@ export class Engine {
       if (capabilityId === 'worker.model_create') files=[args.specPath];
       if (capabilityId === 'worker.model_inspect') files=[args.toolboxPath];
       if (capabilityId === 'worker.real_mine') {
-        const specificationPath=await fs.realpath(args.specPath);
-        if(!this.inside(specificationPath))throw Error('Stage workflow inputs inside this project');
+        const specificationPath=input(args.specPath, true);
         const spec=JSON.parse(await fs.readFile(specificationPath,'utf8'));
         if(spec.schema!=='arcgis-agent/real-mine-v1')throw Error('Expected arcgis-agent/real-mine-v1 specification');
         const crs=spec.coordinateContract;
@@ -206,34 +255,47 @@ export class Engine {
         files=[specificationPath,args.projectPath,...dependencies.map(p=>path.resolve(path.dirname(specificationPath),p))];
       }
       if (capabilityId === 'worker.drillhole_trace') {
-        const receipt = JSON.parse(await fs.readFile(args.receiptPath,'utf8'));
+        const receipt = JSON.parse(await fs.readFile(input(args.receiptPath, true),'utf8'));
         files.push(...Object.values(receipt.normalized_outputs ?? {}).map(p=>path.resolve(this.root,p)));
       }
       if (capabilityId === 'worker.geology_model' && args.contactsPath) files.push(args.contactsPath);
       if (capabilityId === 'worker.geology_model') {
-        const model = JSON.parse(await fs.readFile(args.modelPath,'utf8'));
+        const model = JSON.parse(await fs.readFile(input(args.modelPath, true),'utf8'));
         if (model.terrain) files.push(path.resolve(this.root,model.terrain.path));
       }
-      args.inputDigests = [];
       for (const file of [...new Set(files)]) {
-        const resolved = await fs.realpath(file);
-        if (!this.inside(resolved)) throw new Error('Stage workflow inputs inside this project; originals stay in place');
-        args.inputDigests.push({path:resolved,sha256:crypto.createHash('sha256').update(await fs.readFile(resolved)).digest('hex')});
+        const resolved = input(file, true);
+        // Reviewed code and prepared geology receipts also have independent worker-side pins.
+        if (capabilityId.startsWith('worker.toolbox_') || !capabilityId.startsWith('worker.model_') ||
+            capabilityId === 'worker.model_section') pinned.add(resolved);
       }
     }
     if (['worker.toolbox_catalog','worker.toolbox_run'].includes(capabilityId)) {
       if (!['.pyt','.tbx','.atbx'].includes(path.extname(args.toolboxPath).toLowerCase())) throw new Error('Reviewed toolbox must be a staged .pyt, .tbx or .atbx file');
       if (capabilityId === 'worker.toolbox_run') {
         if (!args.parameters.some(p => typeof p === 'string' && path.resolve(p) === path.resolve(args.outputPath))) throw new Error('Declared outputPath must occur in toolbox parameters');
-        if (args.parameters.some(p => typeof p === 'string' && path.isAbsolute(p) && !this.inside(p))) throw new Error('Stage absolute file arguments inside this project');
+        for (const p of args.parameters) if (typeof p === 'string' && path.isAbsolute(p)) this.mounts.check(p, { workspaceOnly: true });
       }
     }
     if (capabilityId === 'run_geoprocessing' && args.tool === 'project') throw new Error('USE_CHECKED_REPROJECT: freeze the intended scope with CopyFeatures, then use worker.reproject with explicit CRS and transformation');
-    if (capabilityId === 'worker.gp') await prepareGp(this,args);
+    if (capabilityId === 'worker.gp') for (const source of await prepareGp(this, args)) input(source);
+    if (['worker.reproject', 'worker.geometry_audit'].includes(capabilityId)) {
+      for (const key of aclInputKeys) if (args[key]) input(args[key]);
+    }
+    if (capabilityId === 'worker.verify') {
+      for (const check of args.checks ?? []) {
+        const admitted = this.mounts.check(check.path);
+        if (admitted.warning) mountWarnings.add(admitted.warning);
+        try { await fs.stat(datasetContainerPath(admitted.path)); sources.add(check.path); }
+        catch (error) { if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error; }
+      }
+    }
     if(capabilityId==='task_import'||(capabilityId==='presentation_add_page'&&args.path)) {
-      const real=await fs.realpath(args.path);
-      if(!this.inside(real))throw Error('Stage reviewed native object inputs inside this project');
-      args.path=real;args.inputDigests=[{path:real,sha256:await this.fileDigest(real)}];
+      try { args.path = input(args.path, true); }
+      catch (error) {
+        if (!error.message.startsWith('MOUNT_READ_DENIED:')) throw error;
+        throw Error('MOUNT_READ_DENIED: Stage reviewed native object inputs inside this project', { cause: error });
+      }
     }
     let context = null;
     if (!capabilityId.startsWith('worker.')) {
@@ -251,7 +313,7 @@ export class Engine {
       if((['presentation_add_page','presentation_update_page'].includes(capabilityId)||(capabilityId==='set_project_object_cim'&&args.kind==='presentation'))&&!context.connector?.features?.includes('presentation_page_comparison'))throw Error('Install the current connector with presentation page comparison before changing page state');
       if(capabilityId==='open_gp_tool'&&args.expectedOutputPath) {
         if(!context.connector?.features?.includes('ui_gp_history_binding'))throw Error('Install the current connector for declared-output UI history binding');
-        if(!this.inside(args.expectedOutputPath)||!args.parameters.some(p=>typeof p==='string'&&path.resolve(p)===path.resolve(args.expectedOutputPath)))throw Error('Expected UI output must be an explicit staged parameter');
+        if(!args.parameters.some(p=>typeof p==='string'&&path.resolve(p)===path.resolve(args.expectedOutputPath)))throw Error('Expected UI output must be an explicit staged parameter');
         if(await fs.access(args.expectedOutputPath).then(()=>true,()=>false))throw Error('Expected UI output already exists');
       }
       if (capability.requiresConnectorAction && !context.connector?.actions?.includes(capabilityId)) throw new Error('Connected add-in does not implement this capability; install the current connector build');
@@ -276,31 +338,53 @@ export class Engine {
             return t.source.sourcePath;
           });
           const contract={tool:args.toolName.split('.').reverse().join('_'),parameters:[...new Set(targets),...args.parameters.filter(p=>typeof p==='string')],executionMode:'in_place',inPlacePaths:[...new Set(targets)],confirmInPlace:true,environment:args.environment};
-          await prepareGp(this,contract);
-          args.inPlacePaths=contract.inPlacePaths;args.inputDigests=contract.inputDigests;args.resources=contract.resources;
+          for (const source of await prepareGp(this,contract)) input(source);
+          args.inPlacePaths=contract.inPlacePaths;args.resources=contract.resources;
         } else {
           if (!args.outputPath) throw Error('create mode requires a new outputPath');
           if (args.confirmInPlace) throw Error('confirmInPlace requires in_place mode');
           if (!args.parameters.some(p => typeof p === 'string' && path.resolve(p) === path.resolve(args.outputPath))) throw new Error('Declared outputPath must occur in GP parameters');
+          if (this.mounts.mounts.length) {
+            const tool = args.toolName.split('.').reverse().join('_');
+            const admitted = await admitGpPaths(this.mounts, { ...args, tool }, { checkMode: false });
+            for (const source of admitted.sources) input(source);
+            args.resources = admitted.resources;
+          }
         }
         if (!this.catalog?.tools?.some(t => t.toLowerCase() === args.toolName.toLowerCase() || t.toLowerCase() === args.toolName.split('.').reverse().join('_').toLowerCase())) throw new Error('Tool not found in installed catalog');
       }
     } else if (capabilityId === 'worker.script') {
-      const scriptPath = path.resolve(args.scriptPath ?? '');
-      if (!this.inside(scriptPath) || path.extname(scriptPath) !== '.py') throw new Error('Reviewed script must be a Python file inside this project');
-      args.scriptPath = scriptPath; args.scriptSha256 = crypto.createHash('sha256').update(await fs.readFile(scriptPath)).digest('hex');
+      const scriptPath = input(args.scriptPath, true);
+      if (path.extname(scriptPath) !== '.py') throw new Error('Reviewed script must be a Python file inside this project');
+      args.scriptPath = scriptPath;
+      pinned.add(scriptPath);
     }
-    if (capabilityId === 'worker.geometry_audit' && !this.inside(args.reportPath)) throw new Error('Stage geometry audit reports inside this task project');
-    if (args.outputPath) {
-      if (!this.inside(args.outputPath)) throw new Error('Stage new outputs inside this task project');
-      try { await fs.stat(args.outputPath); throw new Error('Output already exists; old files cannot prove a new run'); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    const writeBindings = this.checkWrites(capabilityId, args, context);
+    for (const output of [args.outputPath, args.reportPath, ...(args.outputPaths ?? [])].filter(Boolean)) {
+      const real = writeBindings.find(binding => binding.path === output).real;
+      try { await fs.stat(real); throw new Error('Output already exists; old files cannot prove a new run'); }
+      catch (error) { if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error; }
     }
-    const payload = { capabilityId, args, checks, authorizationScope, context, recovery: this.recovery(capabilityId) };
-    // Correlation IDs identify transport attempts, not the operation's meaning.
-    // Keep them in provenance but exclude them from semantic deduplication.
-    const id = crypto.randomUUID(), hash = digest({...payload, context: context ? {fingerprint:context.fingerprint,state:context.state} : null});
-    this.journal.addOperation(id, hash, payload);
-    return { preparedId: id, hash, ...payload };
+    const evidence = sources.size || evidenceTier !== 'auto' || capabilityId === 'worker.gp'
+      ? await fingerprintInputs(this.mounts, sources, evidenceTier) : null;
+    if (evidence) for (const warning of evidence.warnings) mountWarnings.add(warning);
+    if (evidence || pinned.size) {
+      const hashes = new Map((evidence?.inputDigests ?? []).map(entry => [entry.path, entry.sha256]));
+      for (const file of pinned) if (!hashes.has(file)) hashes.set(file, await this.fileDigest(file));
+      args.inputDigests = [...hashes].map(([path, sha256]) => ({ path, sha256 }));
+    }
+    if (capabilityId === 'open_project') args.projectDigest = args.inputDigests[0].sha256;
+    if (capabilityId === 'worker.script') args.scriptSha256 = args.inputDigests.find(entry => entry.path === args.scriptPath).sha256;
+    const fileTransfer = frozenFileTransfers.has(capabilityId) && (args.outputPath || args.outputPaths?.length);
+    const sourceBackend = capabilityId.startsWith('worker.') ? 'arcpy_worker' : 'native_pro';
+    const semantics = fileTransfer
+      ? { sourceBackend, ...intent.semantics, targetBackend: 'file' }
+      : intent.semantics;
+    return { capabilityId, args, checks, authorizationScope, context, recovery: this.recovery(capabilityId), intentHash: digest(intent),
+      writeBindings, ...(evidence && { evidence: { inputs: evidence.inputs, tier: evidence.evidenceTier, hash: evidence.hash,
+        paths: evidence.paths, pinned: [...pinned] }, input_evidence: evidenceReceipt(evidence) }),
+      ...(mountWarnings.size > 0 && { mountWarnings: [...mountWarnings] }),
+      ...(semantics && { semantics_transfer: assessSemanticsTransfer(semantics) }) };
   }
   async restore({ jobId, authorizationScope }) {
     const job = this.get(jobId);
@@ -346,6 +430,67 @@ export class Engine {
     return this.prepare({ capabilityId, arguments: args, authorizationScope, checks: [] }, { observedContext: current });
   }
   inside(file) { const rel = path.relative(this.root, path.resolve(file)); return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel); }
+  async readCapability({ capabilityId, arguments: args = {}, authorizationScope, evidenceTier }) {
+    if (this.capabilities.isReadOnly(capabilityId, args) !== true ||
+        (capabilityId === 'worker.gp' && !isGpQuery(args)) ||
+        stagedWriteKeys.some(key => args[key]) || args.outputPaths?.length || args.inPlacePaths?.length) {
+      throw Error('READ_ONLY_REQUIRED: use execute_operation for a write or a GP mode other than an admitted query');
+    }
+    const intent = this.operationIntent({ capabilityId, arguments: args, authorizationScope, evidenceTier });
+    if (this.capabilities.isReadOnly(capabilityId, intent.args) !== true) throw Error('READ_ONLY_REQUIRED: capability would write');
+    const job = { id: crypto.randomUUID(), created: now(), operation_key: null };
+    const activity = {};
+    this.active.set(job.id, activity);
+    try {
+      const plan = await this.plan(intent);
+      const outcome = await this.execute(job, plan, activity);
+      this.journal.recordRead(job.id, intent, outcome.state, job.created);
+      return { readId: job.id, capabilityId, state: outcome.state, result: this.annotateResult(plan, activity, outcome.result) };
+    } catch (error) {
+      this.journal.recordRead(job.id, intent, 'rejected', job.created);
+      throw error;
+    } finally {
+      this.active.delete(job.id);
+    }
+  }
+
+  async executeOperation(request) {
+    const { operationKey, waitMs = 15000 } = request;
+    if (typeof operationKey !== 'string' || !operationKey.trim() || operationKey.length > 200) throw Error('Stable operationKey required');
+    if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 60000) throw Error('INVALID_REQUEST: waitMs must be 0..60000');
+    const intent = this.operationIntent(request), intentHash = digest(intent);
+    const reuse = old => {
+      const operation = this.journal.operationFor(old);
+      if (operation.intentHash !== intentHash) throw Error('Operation key reused with different content');
+      return old;
+    };
+    const launch = async () => {
+      const { preparedId } = await this.prepare(request);
+      const existing = this.lookupOperation(operationKey);
+      return existing ? reuse(existing) : this.start({ preparedId, operationKey });
+    };
+    let job = this.lookupOperation(operationKey);
+    if (job) job = reuse(job);
+    else {
+      let pending = this.pendingStarts.get(operationKey);
+      if (!pending) {
+        const started = launch().finally(() => this.pendingStarts.delete(operationKey));
+        this.pendingStarts.set(operationKey, pending = { intentHash, started });
+      }
+      if (pending.intentHash !== intentHash) throw Error('Operation key reused with different content');
+      job = await pending.started;
+    }
+    const stopAt = performance.now() + waitMs;
+    while (!terminal.has(job.state) && performance.now() < stopAt) {
+      await delay(Math.max(0, Math.min(35, stopAt - performance.now())));
+      job = this.get(job.id);
+    }
+    return terminal.has(job.state)
+      ? { ...job, jobId: job.id, operationKey, completedWithinWait: true }
+      : { jobId: job.id, operationKey, state: job.state, completedWithinWait: false,
+        next: 'Poll get_job / get_job_progress or read arcgis://jobs/{jobId}' };
+  }
+
   start(args) {
     const job = this.journal.start(args);
     if (job.state === 'queued') setImmediate(() => this.pump());
@@ -376,10 +521,18 @@ export class Engine {
         ? { state: 'failed', result: { ...unknownOutcome(error.message), execution_status: 'failed', persistence_status: 'not_saved_or_not_applicable' } }
         : { state: 'outcome_unknown', result: unknownOutcome(error.message) };
     }
+    outcome.result = this.annotateResult(op, activity, outcome.result);
     try { await this.finish(job, keys, outcome); }
     finally { await activity.cancelDispatch; }
   }
   async finish(job, keys, outcome) { return this.journal.finish(job, keys, outcome); }
+  annotateResult(op, activity, result) {
+    const inputEvidence = activity.inputEvidence ?? op.input_evidence;
+    const mountWarnings = [...new Set([...(op.mountWarnings ?? []), ...(result.outputs?.mountWarnings ?? [])])];
+    return { ...result, ...(inputEvidence && { input_evidence: inputEvidence }),
+      ...(op.semantics_transfer && { semantics_transfer: op.semantics_transfer }),
+      ...(mountWarnings.length && { mountWarnings }) };
+  }
   async execute(job, op, activity) {
     let value;
     const readOnly = this.capabilities.isReadOnly(op.capabilityId, op.args);
@@ -388,9 +541,24 @@ export class Engine {
     };
     try {
       beforeDispatch();
-      for (const input of op.args.inputDigests ?? []) if (await this.fileDigest(input.path) !== input.sha256) throw new Error('STALE_INPUT: prepared workflow source changed');
+      const writes = this.checkWrites(op.capabilityId, op.args, op.context);
+      if (op.writeBindings && canonical(writes) !== canonical(op.writeBindings)) throw Error('STALE_OUTPUT: prepared path resolved to a different location');
+      if (op.evidence) {
+        const driftCode = op.capabilityId === 'worker.script' ? 'STALE_SCRIPT: ' : 'STALE_INPUT: ';
+        const current = await fingerprintInputs(this.mounts, op.evidence.inputs, op.evidence.tier).catch(error => {
+          throw Error(driftCode + error.message, { cause: error });
+        });
+        activity.inputEvidence = evidenceReceipt(current);
+        if (current.hash !== op.evidence.hash) throw Error(driftCode + 'prepared source changed');
+      }
+      const checkedByTier = op.evidence?.tier === 'strict_sha256';
+      for (const input of op.args.inputDigests ?? []) {
+        if (checkedByTier || (op.evidence && !op.evidence.pinned.includes(input.path))) continue;
+        this.mounts.check(input.path);
+        if (await this.fileDigest(input.path) !== input.sha256) throw new Error('STALE_INPUT: prepared workflow source changed');
+      }
       if (op.capabilityId.startsWith('worker.')) {
-        if (op.args.scriptPath && crypto.createHash('sha256').update(await fs.readFile(op.args.scriptPath)).digest('hex') !== op.args.scriptSha256) throw new Error('STALE_SCRIPT: prepared script bytes changed');
+        if (op.args.scriptPath && await this.fileDigest(this.mounts.check(op.args.scriptPath, { workspaceOnly: true }).path) !== op.args.scriptSha256) throw new Error('STALE_SCRIPT: prepared script bytes changed');
         beforeDispatch();
         value = await this.worker({ ...op.args, mode: op.capabilityId.slice(7) }, job.id, activity, beforeDispatch);
         if (op.capabilityId === 'worker.catalog' && value.execution_status === 'succeeded') await this.persistCatalog(value);
@@ -424,7 +592,7 @@ export class Engine {
         return { state: 'failed', result: { execution_status: 'save_failed', verification_status: 'unverified', persistence_status: 'project_not_saved; in_memory_changes_retained; data_save_separate', error: e.message,
           next: 'Inspect the existing in-memory changes and file condition; retry only save_project, never replay the edits' } };
       }
-      const precondition = /STALE_|INVALID_REQUEST:|EXPIRED_REQUEST|PROJECT_NOT_READY|START_PAGE_REQUIRED|UNKNOWN_CRS|EMPTY_SELECTION|UI_FOREGROUND_MISMATCH|UI_FOCUS_MISMATCH|UI_FOCUS_MISSING|UI_MODAL_ACTIVE|UI_POINT_OBSCURED|UI_INPUT_BUSY|UI_WINDOW_MISMATCH|UI_WINDOW_MISSING|UI_WINDOW_MINIMIZED|Credential controls require direct user input|Native command is unavailable in the current context|Target feature layer not found in active map|Concurrent change or expected value mismatch/.test(e.message);
+      const precondition = /STALE_|MOUNT_(?:READ_DENIED|WRITE_DENIED|INVALID_PATH):|INVALID_REQUEST:|EXPIRED_REQUEST|PROJECT_NOT_READY|START_PAGE_REQUIRED|UNKNOWN_CRS|EMPTY_SELECTION|UI_FOREGROUND_MISMATCH|UI_FOCUS_MISMATCH|UI_FOCUS_MISSING|UI_MODAL_ACTIVE|UI_POINT_OBSCURED|UI_INPUT_BUSY|UI_WINDOW_MISMATCH|UI_WINDOW_MISSING|UI_WINDOW_MINIMIZED|Credential controls require direct user input|Native command is unavailable in the current context|Target feature layer not found in active map|Concurrent change or expected value mismatch/.test(e.message);
       return { state: precondition || readOnly ? 'failed' : 'outcome_unknown', result: {
         execution_status: precondition ? 'rejected_before_execution' : readOnly ? 'failed' : 'unknown',
         verification_status: 'unverified', persistence_status: readOnly ? 'not_saved_or_not_applicable' : 'unverified', error: e.message,
@@ -444,9 +612,9 @@ export class Engine {
       try {
         let actual;
         if (check.action === 'file') {
-          if (!this.inside(check.path)) throw new Error('File evidence outside task scope');
-          const st = await fs.stat(check.path); const bytes = await fs.readFile(check.path);
-          actual = { exists: st.isFile(), bytes: st.size, sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
+          const filename = this.mounts.check(check.path).path;
+          const st = await fs.stat(filename);
+          actual = { exists: st.isFile(), bytes: st.size, sha256: await this.fileDigest(filename) };
         } else {
           if (!this.capabilities.get(check.action)?.verificationRead) throw new Error('Verification must use a read-only action');
           actual = await this.invoke(op.args.processId, { ...check.arguments, action: check.action, expectedInstance: op.context.state.instanceHandle, expectedProject: op.context.state.projectPath, requestId: crypto.randomUUID() });
@@ -515,16 +683,14 @@ export class Engine {
     return reconciled;
   }
   async fileDigest(file) {
-    const hash = crypto.createHash('sha256');
-    for await (const chunk of fsSync.createReadStream(file)) hash.update(chunk);
-    return hash.digest('hex');
+    return fileSha256(file);
   }
   async worker(request, jobId, activity, beforeDispatch) {
     return this.workerSupervisor.run(request, jobId, activity, beforeDispatch);
   }
   close() {
     if (this.closePromise) return this.closePromise;
-    if (this.active.size) throw new Error('Running jobs must finish or be reconciled before shutdown');
+    if (this.active.size || this.pendingStarts.size) throw new Error('Running jobs must finish or be reconciled before shutdown');
     this.uia.close?.();
     this.closed = true;
     this.journal.close();

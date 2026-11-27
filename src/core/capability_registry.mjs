@@ -245,7 +245,7 @@ const builtins = [
     id: 'worker.toolbox_catalog',
     description: 'Import a reviewed, project-local toolbox and discover its tools and parameters. Importing Python toolboxes executes their code as the current user.',
     schema: z.strictObject({toolboxPath:z.string().min(1)}),
-    readOnly: true,
+    readOnly: false,
   },
   {
     id: 'worker.toolbox_run',

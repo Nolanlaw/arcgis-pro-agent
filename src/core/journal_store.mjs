@@ -28,7 +28,9 @@ export class JournalStore {
       CREATE TABLE IF NOT EXISTS resource_locks(resource_key TEXT PRIMARY KEY, job_id TEXT NOT NULL, operation_key TEXT NOT NULL,
         lock_state TEXT NOT NULL CHECK(lock_state IN ('active','quarantined')), acquired_at TEXT NOT NULL, updated_at TEXT NOT NULL, reason TEXT);
       CREATE TABLE IF NOT EXISTS job_controls(job_id TEXT PRIMARY KEY, cancel_requested_at TEXT, cancel_dispatched_at TEXT,
-        cancel_dispatch_status TEXT, reconciled_at TEXT, reconciliation_status TEXT, reconciliation_note TEXT, receipt_status TEXT);`);
+        cancel_dispatch_status TEXT, reconciled_at TEXT, reconciliation_status TEXT, reconciliation_note TEXT, receipt_status TEXT);
+      CREATE TABLE IF NOT EXISTS read_audit(id TEXT PRIMARY KEY, capability_id TEXT NOT NULL,
+        authorization_scope TEXT NOT NULL, state TEXT NOT NULL, started TEXT NOT NULL, finished TEXT NOT NULL);`);
         if (recover) this.recoverInterruptedJobs();
       });
     } catch (error) {
@@ -86,6 +88,14 @@ export class JournalStore {
 
   lookupOperation(operationKey) {
     return this.decode(this.db.prepare('SELECT * FROM jobs WHERE operation_key=?').get(operationKey));
+  }
+
+  operationState(operationKey) {
+    return this.db.prepare('SELECT id AS jobId, state FROM jobs WHERE operation_key=?').get(operationKey);
+  }
+
+  recordRead(id, { capabilityId, authorizationScope }, state, started) {
+    this.db.prepare('INSERT INTO read_audit VALUES (?,?,?,?,?,?)').run(id, capabilityId, authorizationScope, state, started, now());
   }
 
   operationFor(job) {
@@ -151,7 +161,8 @@ export class JournalStore {
       .filter(target => (target.identity?.uri ?? target.uri) === args.layerUri && args.layerUri)];
     const files = [state?.projectPath, args.projectPath, args.outputPath, args.expectedOutputPath, args.reportPath,
       ...(args.outputPaths ?? []), ...(args.inPlacePaths ?? []), ...(args.resources ?? []),
-      ...(args.inputDigests ?? []).map(input => input.path)];
+      ...(args.inputDigests ?? []).map(input => input.path), ...(op.evidence?.paths ?? []),
+      ...(op.writeBindings ?? []).map(binding => binding.real)];
     for (const target of targets) {
       const source = target.source?.sourcePath;
       if (typeof source === 'string' && path.isAbsolute(source)) files.push(source);

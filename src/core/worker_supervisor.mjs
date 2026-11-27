@@ -145,8 +145,8 @@ function limit(value, fallback, name, integer = true) {
 }
 
 export class WorkerSupervisor {
-  constructor({ installRoot, workspaceRoot, stateDir, configPath }, options = {}) {
-    Object.assign(this, { installRoot, workspaceRoot, configPath, options });
+  constructor({ installRoot, workspaceRoot, stateDir, configPath, mounts }, options = {}) {
+    Object.assign(this, { installRoot, workspaceRoot, configPath, options, mounts });
     this.workerDir = path.join(stateDir, 'workers');
     this.trees = new Set();
     this.executing = new Map();
@@ -180,7 +180,7 @@ export class WorkerSupervisor {
     const installed = path.join(this.installRoot, 'src', scriptName);
     const script = existsSync(installed) ? installed : fileURLToPath(new URL('../' + scriptName, import.meta.url));
     const userHome = process.env.USERPROFILE || os.homedir();
-    const env = { ...process.env, ARCGIS_PRO_AGENT_WORKSPACE_ROOT: this.workspaceRoot,
+    const env = { ...process.env, ...this.mounts?.workerEnvironment(), ARCGIS_PRO_AGENT_WORKSPACE_ROOT: this.workspaceRoot,
       USERPROFILE: userHome, APPDATA: process.env.APPDATA || path.join(userHome, 'AppData', 'Roaming'),
       LOCALAPPDATA: process.env.LOCALAPPDATA || path.join(userHome, 'AppData', 'Local'),
       PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1' };

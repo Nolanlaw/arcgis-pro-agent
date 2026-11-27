@@ -2,6 +2,7 @@
 import math
 from pathlib import Path
 import re
+from core.mount_acl import MountACL, dataset_container
 
 QUERY_TOOL_ALLOWLIST = {
     'getcount',
@@ -15,36 +16,20 @@ QUERY_TOOL_ALLOWLIST = {
 TAGGED_TYPES = {'spatial_reference', 'value_table', 'field_mappings', 'geometry'}
 
 
-def check_staged_path(root, item_str):
-    """Validate that item_str, if it represents a path, does not escape root (resolving junctions)."""
+def check_staged_path(root, item_str, *, acl=None, directory=False):
+    """Return the guarded path for path-like scalars, leaving ordinary GP strings alone."""
     if isinstance(item_str, Path):
         item_str = str(item_str)
     if not isinstance(item_str, str):
         return
-    root = Path(root).resolve()
+    acl = acl if acl is not None else MountACL(root)
     s = item_str.strip(' "\'')
     if not s or s == '#':
         return
 
     p = Path(s)
-    is_absolute = p.is_absolute() or bool(re.search(r'^[A-Za-z]:[\\/]|^\\\\', s))
-    has_traversal = '..' in p.parts or '..' in s.replace('\\', '/').split('/')
-
-    if is_absolute:
-        target = p
-    elif has_traversal or '/' in s or '\\' in s or p.suffix != '':
-        target = root / p
-    else:
-        if not (root / p).exists():
-            return
-        target = root / p
-
-    try:
-        resolved = target.resolve()
-        if not resolved.is_relative_to(root):
-            raise ValueError(f"GP path resolves outside this project: {s}")
-    except (ValueError, OSError):
-        raise ValueError(f"GP path resolves outside this project: {s}")
+    if p.is_absolute() or bool(re.search(r'^[A-Za-z]:|[\\/]', s)) or p.suffix or (acl.root / p).exists():
+        return acl.check(s, directory=directory)
 
 
 def extract_param_paths(value, out=None):
@@ -79,7 +64,7 @@ def extract_param_paths(value, out=None):
     return out
 
 
-def validate_tagged_parameter(root, obj):
+def validate_tagged_parameter(root, obj, *, acl=None):
     """Validate a tagged parameter dictionary against the frozen contract."""
     if not isinstance(obj, dict):
         raise ValueError("Tagged parameter must be a dictionary")
@@ -129,7 +114,7 @@ def validate_tagged_parameter(root, obj):
                     raise ValueError("ValueTable numeric cells must be finite numbers")
                 if isinstance(cell, str):
                     for part in cell.split(';'):
-                        check_staged_path(root, part)
+                        check_staged_path(root, part, acl=acl)
 
     elif tag_type == 'field_mappings':
         allowed_keys |= {'value', 'inputs'}
@@ -146,7 +131,7 @@ def validate_tagged_parameter(root, obj):
             raise ValueError("All field_mappings inputs must be non-empty strings")
         for inp in inputs:
             for part in inp.split(';'):
-                check_staged_path(root, part)
+                check_staged_path(root, part, acl=acl)
 
     elif tag_type == 'geometry':
         allowed_keys |= {'json'}
@@ -158,7 +143,7 @@ def validate_tagged_parameter(root, obj):
             raise ValueError("geometry 'json' must be a non-empty dictionary representing Esri geometry JSON")
 
 
-def validate_parameter(root, value):
+def validate_parameter(root, value, *, acl=None, directory=False):
     """Validate a single parameter (primitive, recursive list, or tagged object)."""
     if value is None or isinstance(value, bool):
         return
@@ -167,25 +152,44 @@ def validate_parameter(root, value):
             raise ValueError("Parameter numbers must be finite")
         return
     elif isinstance(value, Path):
-        check_staged_path(root, str(value))
+        check_staged_path(root, str(value), acl=acl, directory=directory)
     elif isinstance(value, str):
         for part in value.split(';'):
-            check_staged_path(root, part)
+            check_staged_path(root, part, acl=acl, directory=directory)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            validate_parameter(root, item)
+            validate_parameter(root, item, acl=acl)
     elif isinstance(value, dict):
-        validate_tagged_parameter(root, value)
+        validate_tagged_parameter(root, value, acl=acl)
     else:
         raise ValueError(f"Unsupported parameter type: {type(value).__name__}")
 
 
-def materialize_parameter(arcpy, value, root=None):
+def bind_scalar_path(root, value, acl):
+    """Bind physical input spellings before ArcPy applies its own workspace."""
+    if root is None or not isinstance(value, (str, Path)):
+        return str(value) if isinstance(value, Path) else value
+
+    def bind(part):
+        unquoted = part.strip(' "\'')
+        token = Path(unquoted)
+        if not unquoted or not (token.is_absolute() or token.suffix or re.search(r"[\\/]", unquoted)):
+            return part
+        resolved = check_staged_path(root, part, acl=acl)
+        if resolved is None or not dataset_container(resolved).exists():
+            return part
+        quote = part.strip()[:1]
+        return quote + str(resolved) + quote if quote in ('"', "'") else str(resolved)
+
+    return ";".join(bind(part) for part in str(value).split(";"))
+
+
+def materialize_parameter(arcpy, value, root=None, *, acl=None):
     """Use the installed, documented ArcPy constructors once; fail visibly."""
     if isinstance(value, (list, tuple)):
-        return [materialize_parameter(arcpy, item, root) for item in value]
+        return [materialize_parameter(arcpy, item, root, acl=acl) for item in value]
     if not isinstance(value, dict):
-        return str(value) if isinstance(value, Path) else value
+        return bind_scalar_path(root, value, acl)
     tag = value['type']
     if tag == 'spatial_reference':
         return arcpy.SpatialReference(value['wkid']) if 'wkid' in value else arcpy.SpatialReference(text=value['wkt'])
@@ -194,19 +198,19 @@ def materialize_parameter(arcpy, value, root=None):
         # determines column datatypes; preserve scalar cells and row boundaries.
         table = arcpy.ValueTable(len(value['columns']))
         for row in value['rows']:
-            table.addRow(row)
+            table.addRow([bind_scalar_path(root, cell, acl) for cell in row])
         return table
     if tag == 'field_mappings':
         mapping = arcpy.FieldMappings()
         mapping.loadFromString(value['value'])
         if root is not None:
-            declared = {str(Path(p).resolve()).casefold() for p in value['inputs']}
+            acl = acl if acl is not None else MountACL(root)
+            declared = {str(acl.check(p)).casefold() for p in value['inputs']}
             for i in range(mapping.fieldCount):
                 field = mapping.getFieldMap(i)
                 for j in range(field.inputFieldCount):
                     source = field.getInputTableName(j)
-                    check_staged_path(root, source)
-                    if str(Path(source).resolve()).casefold() not in declared:
+                    if str(acl.check(source)).casefold() not in declared:
                         raise ValueError('FieldMappings source is not in its frozen inputs: ' + source)
         return mapping
     if tag == 'geometry':

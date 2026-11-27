@@ -3,23 +3,22 @@ import json
 import math
 from pathlib import Path
 import re
+from core.mount_acl import MountACL
 
 
 def new_output(root, value):
-    root, output = Path(root).resolve(), Path(value).resolve()
-    if output == root or not output.is_relative_to(root) or output.exists():
+    acl = MountACL(root)
+    output = acl.check(value, write=True)
+    if output == acl.root or output.exists():
         raise ValueError('Output must be a new path inside the task project')
     return output
 
 
-def staged_input(root, value):
-    value = Path(value).resolve()
-    if not value.is_relative_to(Path(root).resolve()):
-        raise ValueError('Stage inputs inside this task project')
-    return str(value)
+def staged_input(root, value, *, acl=None):
+    return str((acl if acl is not None else MountACL(root)).check(value))
 
 
-def checked_environment(root, values=None):
+def checked_environment(root, values=None, *, acl=None):
     values = dict(values or {})
     allowed = {'cellSize', 'snapRaster', 'mask', 'parallelProcessingFactor',
                'outputCoordinateSystem', 'resamplingMethod', 'compression', 'processorType'}
@@ -29,7 +28,7 @@ def checked_environment(root, values=None):
         raise ValueError('processorType must be CPU or GPU')
     for key in ('snapRaster', 'mask'):
         if key in values:
-            values[key] = staged_input(root, values[key])
+            values[key] = staged_input(root, values[key], acl=acl)
     if 'cellSize' in values:
         size = values['cellSize']
         if isinstance(size, bool) or not (isinstance(size, (int, float)) and math.isfinite(size) and size > 0 or size in ('MAXOF', 'MINOF')):

@@ -9,6 +9,7 @@ import re
 import sys
 
 from arcpy_worker import resolve_workspace_root, run_request, task_temp, write_result
+from core.mount_acl import MountACL
 
 
 POLICY = json.loads((Path(__file__).parent / "core" / "warm_worker_policy.json").read_text(encoding="utf-8"))
@@ -100,12 +101,13 @@ def run_task(arcpy, worker_dir, params):
     if not admits(request):
         raise ValueError("Mode or tool requires an isolated process")
     cleanup_errors = []
+    acl = MountACL(root)
     with capture_output(worker_dir / (job_id + ".log")), task_temp(request_path) as worker_temp:
         scratch = worker_temp / "scratch"
         scratch.mkdir()
         try:
             with arcpy.EnvManager(workspace=str(worker_temp), scratchWorkspace=str(scratch), overwriteOutput=False):
-                result = run_request(arcpy, root, request_path, request, worker_temp, scratch_workspace=scratch)
+                result = run_request(arcpy, root, request_path, request, worker_temp, scratch_workspace=scratch, acl=acl)
         finally:
             for cleanup in (arcpy.ResetEnvironments, gc.collect, arcpy.management.ClearWorkspaceCache):
                 try:
