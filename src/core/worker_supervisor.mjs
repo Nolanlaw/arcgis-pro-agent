@@ -145,8 +145,8 @@ function limit(value, fallback, name, integer = true) {
 }
 
 export class WorkerSupervisor {
-  constructor({ installRoot, workspaceRoot, stateDir, configPath, mounts }, options = {}) {
-    Object.assign(this, { installRoot, workspaceRoot, configPath, options, mounts });
+  constructor({ installRoot, workspaceRoot, stateDir, configPath, mounts, telemetry }, options = {}) {
+    Object.assign(this, { installRoot, workspaceRoot, configPath, options, mounts, telemetry });
     this.workerDir = path.join(stateDir, 'workers');
     this.trees = new Set();
     this.executing = new Map();
@@ -284,6 +284,11 @@ export class WorkerSupervisor {
   }
 
   async run(request, jobId, activity, beforeDispatch) {
+    const work = () => this.runRequest(request, jobId, activity, beforeDispatch);
+    return this.telemetry ? this.telemetry.run('worker_supervisor.run', { jobId, attributes: { 'arcgis.worker.mode': request.mode } }, work) : work();
+  }
+
+  async runRequest(request, jobId, activity, beforeDispatch) {
     if (this.closing) throw new Error('Worker supervisor is closed');
     if (typeof jobId !== 'string' || !/^[a-z0-9_-]{1,128}$/i.test(jobId)) throw new Error('Invalid worker job ID');
     const settings = await this.configuration();
@@ -293,14 +298,16 @@ export class WorkerSupervisor {
     if (settings.mode === 'warm' && warmEligible(request)) {
       return this.queue(async () => {
         if (this.active && this.active.settings.key !== settings.key) await this.clearWarm();
-        const worker = await this.activate(settings);
+        const worker = await (this.telemetry ? this.telemetry.run('arcpy.warm.activate', {}, () => this.activate(settings)) : this.activate(settings));
         this.startHeartbeat();
-        return this.runWarm(worker, settings, requestPath, jobId, activity, beforeDispatch);
+        const run = () => this.runWarm(worker, settings, requestPath, jobId, activity, beforeDispatch);
+        return this.telemetry ? this.telemetry.run('arcpy.warm', { kind: 3 }, run) : run();
       });
     }
     if (settings.mode === 'isolated' && this.active) await this.queue(() => this.clearWarm());
     const script = request.mode === 'camel_table_sample' ? 'core/camel_table_sample.py' : 'arcpy_worker.py';
-    return this.runIsolated(settings, requestPath, jobId, activity, beforeDispatch, script);
+    const run = () => this.runIsolated(settings, requestPath, jobId, activity, beforeDispatch, script);
+    return this.telemetry ? this.telemetry.run('arcpy.isolated', { kind: 3 }, run) : run();
   }
 
   track(jobId, tree, activity) {

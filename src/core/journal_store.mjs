@@ -4,6 +4,7 @@ import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { datasetContainerPath } from '../gp_contract.mjs';
+import { currentTraceparent } from './telemetry.mjs';
 
 const now = () => new Date().toISOString();
 export const notStarted = { execution_status: 'not_started', verification_status: 'not_applicable', persistence_status: 'no_side_effects' };
@@ -31,7 +32,8 @@ export class JournalStore {
       CREATE TABLE IF NOT EXISTS job_controls(job_id TEXT PRIMARY KEY, cancel_requested_at TEXT, cancel_dispatched_at TEXT,
         cancel_dispatch_status TEXT, reconciled_at TEXT, reconciliation_status TEXT, reconciliation_note TEXT, receipt_status TEXT);
       CREATE TABLE IF NOT EXISTS read_audit(id TEXT PRIMARY KEY, capability_id TEXT NOT NULL,
-        authorization_scope TEXT NOT NULL, state TEXT NOT NULL, started TEXT NOT NULL, finished TEXT NOT NULL);`);
+        authorization_scope TEXT NOT NULL, state TEXT NOT NULL, started TEXT NOT NULL, finished TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS job_trace_context(job_id TEXT PRIMARY KEY, traceparent TEXT NOT NULL);`);
         if (recover) this.recoverInterruptedJobs();
       });
     } catch (error) {
@@ -95,6 +97,10 @@ export class JournalStore {
     return this.db.prepare('SELECT id AS jobId, state FROM jobs WHERE operation_key=?').get(operationKey);
   }
 
+  traceParent(id) {
+    return this.db.prepare('SELECT traceparent FROM job_trace_context WHERE job_id=?').get(id)?.traceparent ?? null;
+  }
+
   recordRead(id, { capabilityId, authorizationScope }, state, started) {
     this.db.prepare('INSERT INTO read_audit VALUES (?,?,?,?,?,?)').run(id, capabilityId, authorizationScope, state, started, now());
   }
@@ -147,6 +153,8 @@ export class JournalStore {
       if (old) { if (old.hash !== op.hash) throw new Error('Operation key reused with different content'); return this.decode(old); }
       const id = crypto.randomUUID(), time = now();
       this.db.prepare('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?)').run(id, operationKey, op.hash, preparedId, 'queued', null, time, time);
+      const traceparent = currentTraceparent();
+      if (traceparent) this.db.prepare('INSERT INTO job_trace_context VALUES (?, ?)').run(id, traceparent);
       this.recordEvent(id, 'queued', null, time);
       return this.get(id);
     });

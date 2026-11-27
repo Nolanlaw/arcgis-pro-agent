@@ -457,7 +457,9 @@ class CodeActRun {
           const step = { sequence: frame.id, method: Object.hasOwn(methods, frame.method) ? frame.method : 'unknown' };
           this.steps.push(step);
           try {
-            const value = await this.dispatch(normalizeRequest(frame), step);
+            const value = await this.engine.telemetry.run('camel.gis_broker', {
+              attributes: { 'arcgis.broker.method': step.method, 'arcgis.broker.sequence': step.sequence },
+            }, () => this.dispatch(normalizeRequest(frame), step));
             this.active();
             this.send({ jsonrpc: '2.0', id: frame.id, result: { value: value ?? null, tainted: true } }, maxOutputBytes);
             step.status = 'succeeded';

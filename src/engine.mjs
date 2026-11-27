@@ -27,10 +27,12 @@ import { compileRftFusion } from './core/rft_fusion.mjs';
 import { explainSpatialPlan, validateSpatialEnvelope } from './core/spatial_explain.mjs';
 import { applyProjectPlan, buildApplyPlan, detectProjectDrift, diagnoseMapDrawing, planProjectDiff } from './core/project_diff.mjs';
 import { auditGeoreferencing, compileCimChartContract, filterBimElements, filterLasPoints, profileNumericField } from './core/domain_contracts.mjs';
+import { TraceRecorder } from './core/telemetry.mjs';
 
 export { supportedProtocols } from './core/protocol.mjs';
 export { ArtifactStore } from './core/artifact_store.mjs';
 export { compactPayload, inlineBudget } from './mcp_result.mjs';
+export { exportDiagnosticsBundle, recentTraces } from './core/telemetry.mjs';
 
 export const canonical = value => JSON.stringify(value, (_, v) => v && !Array.isArray(v) && typeof v === 'object' ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b))) : v);
 const digest = value => crypto.createHash('sha256').update(canonical(value)).digest('hex');
@@ -51,7 +53,10 @@ export class Engine {
     this.root = this.workspaceRoot = path.resolve(options.workspaceRoot ?? root);
     this.stateDir = path.resolve(options.stateDir ?? path.join(path.resolve(root), 'state'));
     this.configPath = path.resolve(this.installRoot, options.configPath ?? 'config.local.json');
-    this.invoke = invoke; this.sessions = sessions;
+    this.telemetry = new TraceRecorder(this.stateDir);
+    this.invoke = (pid, request) => this.telemetry.run('pro.pipe', { kind: 3, attributes: { 'arcgis.action': request.action } },
+      () => invoke.call(this, pid, request));
+    this.sessions = sessions;
     this.uia = uia ?? new UIAClient(this.installRoot);
     this.active = new Map(); this.pumping = false;
     this.pendingStarts = new Map();
@@ -291,13 +296,14 @@ export class Engine {
     return [...writes].map(([path, real]) => ({ path, real }));
   }
   async prepare(request, options) {
-    const payload = await this.plan(this.operationIntent(request), options);
+    const payload = await this.telemetry.run('engine.prepare', { attributes: { 'arcgis.capability': request.capabilityId } },
+      () => this.plan(this.operationIntent(request), options));
     const { input_evidence, ...semanticPayload } = payload;
     // Timings and correlation IDs describe an observed attempt, independent of its intent.
     const { context } = payload;
     const hash = digest({ ...semanticPayload, context: context ? { fingerprint: context.fingerprint, state: context.state } : null });
     const id = crypto.randomUUID();
-    this.journal.addOperation(id, hash, payload);
+    this.telemetry.run('journal.prepare', {}, () => this.journal.addOperation(id, hash, payload));
     return { preparedId: id, hash, ...payload };
   }
   async plan(intent, { observedContext = null } = {}) {
@@ -594,17 +600,19 @@ export class Engine {
     const job = { id: crypto.randomUUID(), created: now(), operation_key: null };
     const activity = {};
     this.active.set(job.id, activity);
-    try {
-      const plan = await this.plan(intent);
-      const outcome = await this.execute(job, plan, activity);
-      this.journal.recordRead(job.id, intent, outcome.state, job.created);
-      return { readId: job.id, capabilityId, state: outcome.state, result: this.annotateResult(plan, activity, outcome.result) };
-    } catch (error) {
-      this.journal.recordRead(job.id, intent, 'rejected', job.created);
-      throw error;
-    } finally {
-      this.active.delete(job.id);
-    }
+    return this.telemetry.run('engine.read', { jobId: job.id, attributes: { 'arcgis.capability': capabilityId } }, async () => {
+      try {
+        const plan = await this.plan(intent);
+        const outcome = await this.execute(job, plan, activity);
+        this.telemetry.run('journal.read_audit', {}, () => this.journal.recordRead(job.id, intent, outcome.state, job.created));
+        return { readId: job.id, capabilityId, state: outcome.state, result: this.annotateResult(plan, activity, outcome.result) };
+      } catch (error) {
+        this.telemetry.run('journal.read_audit', {}, () => this.journal.recordRead(job.id, intent, 'rejected', job.created));
+        throw error;
+      } finally {
+        this.active.delete(job.id);
+      }
+    });
   }
 
   async executeOperation(request) {
@@ -651,7 +659,11 @@ export class Engine {
   }
 
   start(args) {
-    const job = this.journal.start(args);
+    const job = this.telemetry.run('journal.start', {}, span => {
+      const started = this.journal.start(args);
+      span.bindJob(started.id);
+      return started;
+    });
     if (job.state === 'queued') setImmediate(() => this.pump());
     return job;
   }
@@ -662,11 +674,13 @@ export class Engine {
     if (this.closed || this.pumping) return; this.pumping = true;
     try {
       for (const row of this.journal.queuedJobs()) {
-        const claimed = this.claim(row.id);
+        const parent = this.journal.traceParent(row.id);
+        const claimed = this.telemetry.run('journal.claim', { parent, jobId: row.id }, () => this.claim(row.id));
         if (!claimed) continue;
         const activity = { worker: null, gpInFlight: false, cancelDispatch: null };
         this.active.set(row.id, activity);
-        this.run(claimed, activity)
+        this.telemetry.run('engine.job', { parent, jobId: row.id, resourceKeys: claimed.keys,
+          attributes: { 'arcgis.capability': claimed.op.capabilityId } }, () => this.run(claimed, activity))
           .finally(() => { this.active.delete(row.id); this.pump(); })
           .catch(error => console.error('Job journal update failed for ' + row.id, error));
       }
@@ -683,8 +697,14 @@ export class Engine {
     outcome.result = this.annotateResult(op, activity, outcome.result);
     try { await this.finish(job, keys, outcome); }
     finally { await activity.cancelDispatch; }
+    return outcome;
   }
-  async finish(job, keys, outcome) { return this.journal.finish(job, keys, outcome); }
+  async finish(job, keys, outcome) {
+    return this.telemetry.run('journal.finish', { jobId: job.id, resourceKeys: keys }, async () => {
+      await this.journal.finish(job, keys, outcome);
+      return outcome;
+    });
+  }
   annotateResult(op, activity, result) {
     const inputEvidence = activity.inputEvidence ?? op.input_evidence;
     const mountWarnings = [...new Set([...(op.mountWarnings ?? []), ...(result.outputs?.mountWarnings ?? [])])];
@@ -742,7 +762,7 @@ export class Engine {
         if (await this.fileDigest(input.path) !== input.sha256) throw new Error('STALE_INPUT: prepared workflow source changed');
       }
       if (op.capabilityId === 'execute_gis_code') {
-        const codeAct = await this.codeAct.run(job, op, activity, beforeDispatch);
+        const codeAct = await this.telemetry.run('camel.run', { jobId: job.id }, () => this.codeAct.run(job, op, activity, beforeDispatch));
         const execution = { ok: 'succeeded', failed: 'failed', unknown: 'unknown', cancelled: 'cancelled' }[codeAct.status];
         const persistence = codeAct.status === 'unknown' ? 'inspect_staged_effects_before_replay'
           : codeAct.datasets.length ? 'staged_datasets_reported' : 'no_dataset_output';
@@ -779,7 +799,8 @@ export class Engine {
           beforeDispatch();
           if(!readOnly){const current=await this.context({...op.args,contextPurpose:op.capabilityId});if(current.fingerprint!==c.fingerprint)throw Error('STALE_CONTEXT: inspect the project again before the UI action');}
           beforeDispatch();
-          value=await this.uia.request(op.capabilityId,request,beforeDispatch);
+          value = await this.telemetry.run('uia.request', { kind: 3, attributes: { 'arcgis.action': op.capabilityId } },
+            () => this.uia.request(op.capabilityId, request, beforeDispatch));
           if(value._ui?.instanceHandle!==c.state.instanceHandle)throw Error('UIA instance identity mismatch');
         } else {
           beforeDispatch();
@@ -907,6 +928,7 @@ export class Engine {
     this.closed = true;
     this.semanticSearch?.close();
     this.journal.close();
+    this.telemetry.close();
     return this.closePromise = this.workerSupervisor.close();
   }
 }
