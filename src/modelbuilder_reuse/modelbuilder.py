@@ -160,8 +160,8 @@ def _normalise_parameter(p: dict, index: int) -> tuple[dict | None, str | None]:
 
 # What has actually been verified in ArcGIS Pro 3.7 (generate -> ImportToolbox -> run on data):
 # Linear/branched dependencies with feature-class, table and raster intermediate datasets.
-# Merge reference arrays were executed with two branches after matching native
-# connection_type=Parameter on intermediate variables (Pro 3.7, 2026-10-31).
+# Flat Merge and Mosaic inputs and the row-major Intersect value table were
+# executed with two branches and read back in Pro 3.7.
 # Other unverified multi-input encodings and intermediates that are folders, files
 # or layers (Export -> Train -> Detect deep learning; Select By Location). A model that cannot
 # validate when run as a tool is worse than no model, so these are refused up front.
@@ -177,10 +177,20 @@ _MULTI_INPUT = {
     "management.CompositeBands": "in_rasters",
     "mb.CollectValues": "in_value",
 }
+_FLAT_MULTI = {('management.Merge', 'inputs'), ('mb.CollectValues', 'in_value'),
+               ('management.MosaicToNewRaster', 'input_rasters')}
+_INTERSECT_TABLE = ('analysis.Intersect', 'in_features')
+_VERIFIED_MULTI = _FLAT_MULTI | {_INTERSECT_TABLE}
 _USE_PYT = ("Use the staged worker.workflow DAG for this workflow, or pass allow_unverified=True "
             "if you have a Pro-authored model of the same chain to match.")
 
 _REF = re.compile(r"^\{\{\s*([\w.]+)\s*\}\}$")
+
+
+def _contains_reference(raw):
+    if isinstance(raw, (tuple, list)):
+        return any(_contains_reference(value) for value in raw)
+    return isinstance(raw, str) and _REF.fullmatch(raw) is not None
 
 
 def _build_model(
@@ -193,6 +203,7 @@ def _build_model(
     # 1. Every declared parameter becomes a model variable exposed as a tool
     #    parameter, so the model's dialog matches the spec.
     param_var: dict[str, str] = {}
+    datatypes: dict[str, str] = {}
     for spec in parameters:
         vid = mb.new_id()
         rc = _rc_key(spec["label"])
@@ -218,6 +229,7 @@ def _build_model(
         mb.variables.append(variable)
         mb.params[spec["name"]] = _param_entry(spec, rc)
         param_var[spec["name"]] = vid
+        datatypes[vid] = spec["datatype"]
 
     # 2. Each step becomes a process, with an intermediate variable for its
     #    output so the next step can consume it.
@@ -293,7 +305,39 @@ def _build_model(
                 return None, f'Step #{n}: a finite For requires explicit from, to and nonzero increment.'
 
         for key, raw in (step.get("params") or {}).items():
-            if (tool_name, key) in [('management.Merge', 'inputs'), ('mb.CollectValues', 'in_value')]:
+            connection = tool_name, key
+            if connection == _INTERSECT_TABLE and _contains_reference(raw):
+                if not isinstance(raw, list) or len(raw) < 2:
+                    return None, f'Step #{n}: Intersect multi-input requires at least two feature references.'
+                # GPValueTable stores element IDs in column order across rows.
+                # An empty rank slot selects the native default. A rank can
+                # also be a connected GPLong variable.
+                ids, ranks = [], {}
+                for item in raw:
+                    row = item if isinstance(item, list) else [item]
+                    ref = _REF.fullmatch(row[0]) if row and isinstance(row[0], str) else None
+                    if not ref or len(row) > 2:
+                        return None, f'Step #{n}: each Intersect multi-input row must contain a feature reference and an optional integer rank.'
+                    vid, problem = resolve_reference(ref.group(1), n)
+                    if problem:
+                        return None, problem
+                    if datatypes[vid] != 'DEFeatureClass' or vid in multi_variables:
+                        return None, f'Step #{n}: Intersect multi-input expects scalar feature-class variables.'
+                    rank_id = ''
+                    if len(row) == 2:
+                        rank = row[1]
+                        if type(rank) is not int or not 1 <= rank <= 2_147_483_647:
+                            return None, f'Step #{n}: an Intersect rank must be a positive long integer.'
+                        if rank not in ranks:
+                            rank_id = ranks[rank] = mb.new_id()
+                            mb.variables.append({'id':rank_id, 'title':mb.add_rc(f'model.element{rank_id}', f'Step {n} rank {rank}'),
+                                                 'marked':'true', 'altered':'true', 'connection_type':'Parameter',
+                                                 'datatype':{'type':'GPLong'}, 'value':str(rank)})
+                        rank_id = ranks[rank]
+                    ids.extend([vid, rank_id])
+                process['params'][key] = {'altered':'true', 'element_id':ids}
+                continue
+            if connection in _FLAT_MULTI:
                 values = raw if isinstance(raw, list) else [raw]
                 refs = [_REF.match(value) if isinstance(value, str) else None for value in values]
                 if any(refs):
@@ -307,6 +351,8 @@ def _build_model(
                         ids.append(vid)
                     if len(ids) > 1 and any(vid in multi_variables for vid in ids):
                         return None, f'Step #{n}: a multivalue variable must be supplied as the sole reference.'
+                    if tool_name == 'management.MosaicToNewRaster' and any(datatypes[vid] != 'DERasterDataset' for vid in ids):
+                        return None, f'Step #{n}: MosaicToNewRaster multi-input expects raster dataset variables.'
                     process['params'][key] = {'altered': 'true', 'element_id': ids[0] if len(ids) == 1 and ids[0] in multi_variables else ids}
                     continue
             ref = _REF.match(str(raw)) if isinstance(raw, str) else None
@@ -354,6 +400,7 @@ def _build_model(
                     variable['datatype'] = {'type':'GPMultiValue','datatype':{'type':inter_dt}}
                     multi_variables.add(vid)
                 mb.variables.append(variable)
+                datatypes[vid] = inter_dt
             process["params"][out_key] = {
                 "altered": "true",
                 "direction": "out",
@@ -391,6 +438,7 @@ def _build_model(
                 variable['datatype'] = {'type':'GPMultiValue','datatype':{'type':edt}}
                 multi_variables.add(evid)
             mb.variables.append(variable)
+            datatypes[evid] = edt
             process["params"][key] = {"altered": "true", "direction": "out", "element_id": evid}
             step_named_var[(n, key)] = evid
 
@@ -406,10 +454,8 @@ def _unsupported(steps: list[dict]) -> str | None:
     for n, step in enumerate(steps, start=1):
         tool = str(step.get("tool") or "")
         key = _MULTI_INPUT.get(tool)
-        if key and tool not in ('management.Merge', 'mb.CollectValues') and key in (step.get("params") or {}):
-            raw = step["params"][key]
-            items = raw if isinstance(raw, list) else [raw]
-            if any(isinstance(i, str) and _REF.match(i) for i in items):
+        if key and (tool, key) not in _VERIFIED_MULTI and key in (step.get("params") or {}):
+            if _contains_reference(step["params"][key]):
                 return (f"Step #{n} ({tool}): wiring '{key}' from a {{{{reference}}}} is not supported - "
                         f"multi-input parameters did not validate or run in generated ModelBuilder "
                         f"models on Pro 3.7. {_USE_PYT}")
@@ -443,9 +489,10 @@ def create_model(
 ) -> dict:
     """Write a ``.atbx`` containing a real, editable ModelBuilder model.
 
-    Feature/table/raster chains, Merge references, CollectValues, finite IterateCount,
-    scalar conditions, preconditions and bundled submodels have native execution cases.
-    Other multi-input tools (Intersect, Union ...) and folder/file/layer intermediates
+    Feature/table/raster chains, Intersect value tables, Merge and MosaicToNewRaster
+    references, CollectValues, finite IterateCount, scalar conditions, preconditions
+    and bundled submodels have native execution cases.
+    Other multi-input tools (Union, Append ...) and folder/file/layer intermediates
     are refused with ``code="unsupported_model"`` (``allow_unverified=True`` overrides).
     ``register_in_project=True`` also adds the toolbox to the OPEN Pro project.
 
@@ -661,6 +708,7 @@ def inspect_model(atbx_path: str) -> dict:
                             k: (v['element_id'] if 'element_id' in v else v.get('value'))
                             for k, v in (p.get("params") or {}).items()
                         },
+                        "connectedParameters": [k for k, v in (p.get("params") or {}).items() if 'element_id' in v],
                     }
                     for p in model.get("processes", [])
                 ]

@@ -2,6 +2,8 @@ import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { bridge } from '../vendor/arcgis-pro-mcp/bridge.mjs';
 import { listSessions } from '../vendor/arcgis-pro-mcp/server.mjs';
@@ -18,6 +20,11 @@ import { compileGpArguments, gpToolKey } from './core/named_gp_params.mjs';
 import { SemanticSearch } from './core/semantic_search.mjs';
 import { diagnoseError, RootCauseCircuitBreaker } from './core/error_diagnostics.mjs';
 import { CamelSandbox } from './core/camel_sandbox.mjs';
+import { compileCartographyPlan } from './core/cartography_dsl.mjs';
+import { reviewCartography } from './core/carto_critic.mjs';
+import { diffCim, mergeCimChanges } from './core/cim_diff.mjs';
+import { compileRftFusion } from './core/rft_fusion.mjs';
+import { explainSpatialPlan, validateSpatialEnvelope } from './core/spatial_explain.mjs';
 
 export { supportedProtocols } from './core/protocol.mjs';
 export { ArtifactStore } from './core/artifact_store.mjs';
@@ -32,7 +39,9 @@ const frozenFileTransfers = new Set(['worker.reproject', 'worker.schema_clone', 
 const nativeDataWrites = new Set(['save_edits', 'edit_feature_batch', 'create_feature', 'update_attributes']);
 const aclInputKeys = ['inputPath', 'resultPath'];
 const stagedWriteKeys = ['outputPath', 'reportPath', 'expectedOutputPath'];
+const executeFile = promisify(execFile);
 class CancelledBeforeDispatch extends Error {}
+class SpatialWorkflowBlocked extends Error {}
 export class Engine {
   constructor(root, options = {}) {
     const { invoke = bridge, sessions = listSessions, recover = true, uia } = options;
@@ -184,6 +193,61 @@ export class Engine {
     const diagnosis = diagnoseError(error, signals);
     return { ...diagnosis, ...(scopeKey && this.diagnosticCircuit.status(scopeKey, diagnosis)) };
   }
+  async localAnalysis(capabilityId, request) {
+    const args = this.capabilities.parse(capabilityId, request);
+    switch (capabilityId) {
+      case 'compile_cartography_plan': return compileCartographyPlan(args.spec);
+      case 'diff_cim': return diffCim(args.base, args.target, args);
+      case 'merge_cim_changes': return mergeCimChanges(args.base, args.ours, args.theirs, args);
+      case 'compile_rft_fusion': return compileRftFusion(args);
+      case 'explain_plan': return explainSpatialPlan(args.plan);
+      case 'validate_spatial_envelope': return validateSpatialEnvelope(args);
+      case 'carto_critic_review': {
+        const { layout, pdfPath, visualInput, visualResponse } = args;
+        let pdfEvidence;
+        if (pdfPath) {
+          const staged = this.mounts.check(pdfPath, { workspaceOnly: true }).path;
+          if (!/\.pdf$/i.test(staged)) throw Error('Stage a PDF inside this project');
+          const config = JSON.parse(await fs.readFile(this.configPath, 'utf8'));
+          if (!path.isAbsolute(config.proPython ?? '')) throw Error('Configured Pro Python path required for PDF inspection');
+          const activeId = crypto.randomUUID();
+          this.active.set(activeId, {});
+          try {
+            const { stdout } = await executeFile(config.proPython,
+              ['-B', path.join(this.installRoot, 'src', 'carto_critic.py'), '--pdf', staged],
+              { cwd: this.root, windowsHide: true, timeout: 45000, maxBuffer: 8 * 1024 * 1024 });
+            pdfEvidence = JSON.parse(stdout);
+          } catch (error) {
+            const detail = error.stderr?.trim().split(/\r?\n/).at(-1) || error.code || error.message;
+            throw Error('PDF_INSPECTION_FAILED: ' + detail, { cause: error });
+          } finally {
+            this.active.delete(activeId);
+          }
+        }
+        return reviewCartography(layout, { pdfEvidence, visualInput, visualResponse });
+      }
+      default: throw Error('Unknown local analysis capability');
+    }
+  }
+  async checkSpatialWorkflow({ spatialPlan, outputPath }) {
+    let directory = path.dirname(this.mounts.check(outputPath, { write: true, directory: true }).path);
+    let stats;
+    for (;;) {
+      try {
+        stats = await fs.statfs(directory, { bigint: true });
+        break;
+      } catch (error) {
+        const parent = path.dirname(directory);
+        if (!['ENOENT', 'ENOTDIR'].includes(error.code) || parent === directory) throw error;
+        directory = parent;
+      }
+    }
+    const outputVolumeFreeBytes = Math.min(Number(stats.bavail * stats.bsize),
+      spatialPlan.outputVolumeFreeBytes ?? Number.MAX_SAFE_INTEGER);
+    const explanation = explainSpatialPlan({ ...spatialPlan, outputVolumeFreeBytes });
+    if (explanation.blocked) throw new SpatialWorkflowBlocked(explanation.code + ': ' + explanation.reasons.map(item => item.reason).join('. '));
+    return explanation;
+  }
   recovery(id) { return this.capabilities.recovery(id); }
   operationIntent({ capabilityId, arguments: args = {}, checks = [], authorizationScope, evidenceTier, strictHash, semantics }) {
     if (typeof authorizationScope !== 'string' || !authorizationScope.trim()) throw new Error('Current task authorization scope required');
@@ -241,12 +305,15 @@ export class Engine {
     };
     delete args.inputDigests;
     let codeActInputs;
+    let spatialExplain;
     if (capabilityId === 'execute_gis_code') {
       codeActInputs = this.codeAct.bind(args);
       args.resources = codeActInputs.map(({ real }) => real);
       for (const binding of codeActInputs) input(binding.declared);
     }
     this.checkWrites(capabilityId, args, null);
+    if (capabilityId === 'worker.workflow' && args.spatialPlan) spatialExplain = await this.checkSpatialWorkflow(args);
+    if (capabilityId === 'carto_critic_review' && args.pdfPath) args.pdfPath = input(args.pdfPath, true);
     if (capabilityId === 'open_project') {
       args.projectPath=input(args.projectPath, true);
       if(path.extname(args.projectPath).toLowerCase()!=='.aprx')throw Error('Stage the APRX inside this project');
@@ -428,6 +495,7 @@ export class Engine {
       ? { sourceBackend, ...intent.semantics, targetBackend: 'file' }
       : intent.semantics;
     return { capabilityId, args, checks, authorizationScope, context, recovery: this.recovery(capabilityId), intentHash: digest(intent),
+      ...(spatialExplain && { spatial_explain: spatialExplain }),
       writeBindings, ...(codeActInputs && { codeActInputs }), ...(evidence && { evidence: { inputs: evidence.inputs, tier: evidence.evidenceTier, hash: evidence.hash,
         paths: evidence.paths, pinned: [...pinned] }, input_evidence: evidenceReceipt(evidence) }),
       ...(mountWarnings.size > 0 && { mountWarnings: [...mountWarnings] }),
@@ -643,10 +711,14 @@ export class Engine {
         value = { ...codeAct, execution_status: execution, persistence_status: persistence };
       } else if (op.capabilityId === 'diagnose_error') {
         value = this.diagnose(op.args);
+      } else if (this.capabilities.get(op.capabilityId)?.localAnalysis) {
+        value = await this.localAnalysis(op.capabilityId, op.args);
       } else if (op.capabilityId.startsWith('worker.')) {
         if (op.args.scriptPath && await this.fileDigest(this.mounts.check(op.args.scriptPath, { workspaceOnly: true }).path) !== op.args.scriptSha256) throw new Error('STALE_SCRIPT: prepared script bytes changed');
+        const { spatialPlan, ...workerArgs } = op.args;
+        if (op.capabilityId === 'worker.workflow' && spatialPlan) await this.checkSpatialWorkflow(op.args);
         beforeDispatch();
-        value = await this.worker({ ...op.args, mode: op.capabilityId.slice(7) }, job.id, activity, beforeDispatch);
+        value = await this.worker({ ...workerArgs, mode: op.capabilityId.slice(7) }, job.id, activity, beforeDispatch);
         if (op.capabilityId === 'worker.catalog' && value.execution_status === 'succeeded') await this.persistCatalog(value);
         if (op.capabilityId === 'worker.describe' && value.execution_status === 'succeeded' && Array.isArray(value.parameters)) {
           const tool = value.tool ?? op.args.tool;
@@ -682,7 +754,8 @@ export class Engine {
         return { state: 'failed', result: { execution_status: 'save_failed', verification_status: 'unverified', persistence_status: 'project_not_saved; in_memory_changes_retained; data_save_separate', error: e.message,
           next: 'Inspect the existing in-memory changes and file condition; retry only save_project, never replay the edits' } };
       }
-      const precondition = /STALE_|MOUNT_(?:READ_DENIED|WRITE_DENIED|INVALID_PATH):|INVALID_REQUEST:|EXPIRED_REQUEST|PROJECT_NOT_READY|START_PAGE_REQUIRED|UNKNOWN_CRS|EMPTY_SELECTION|UI_FOREGROUND_MISMATCH|UI_FOCUS_MISMATCH|UI_FOCUS_MISSING|UI_MODAL_ACTIVE|UI_POINT_OBSCURED|UI_INPUT_BUSY|UI_WINDOW_MISMATCH|UI_WINDOW_MISSING|UI_WINDOW_MINIMIZED|Credential controls require direct user input|Native command is unavailable in the current context|Target feature layer not found in active map|Concurrent change or expected value mismatch/.test(e.message);
+      const precondition = e instanceof SpatialWorkflowBlocked ||
+        /STALE_|MOUNT_(?:READ_DENIED|WRITE_DENIED|INVALID_PATH):|INVALID_REQUEST:|EXPIRED_REQUEST|PROJECT_NOT_READY|START_PAGE_REQUIRED|UNKNOWN_CRS|EMPTY_SELECTION|UI_FOREGROUND_MISMATCH|UI_FOCUS_MISMATCH|UI_FOCUS_MISSING|UI_MODAL_ACTIVE|UI_POINT_OBSCURED|UI_INPUT_BUSY|UI_WINDOW_MISMATCH|UI_WINDOW_MISSING|UI_WINDOW_MINIMIZED|Credential controls require direct user input|Native command is unavailable in the current context|Target feature layer not found in active map|Concurrent change or expected value mismatch/.test(e.message);
       return { state: precondition || readOnly ? 'failed' : 'outcome_unknown', result: {
         execution_status: precondition ? 'rejected_before_execution' : readOnly ? 'failed' : 'unknown',
         verification_status: 'unverified', persistence_status: readOnly ? 'not_saved_or_not_applicable' : 'unverified', error: e.message,

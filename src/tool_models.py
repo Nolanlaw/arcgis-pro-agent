@@ -125,4 +125,18 @@ def inspect_staged_model(root, request):
     result = inspect_model(source)
     if not result.get('ok'):
         raise ValueError(result.get('error', 'Model inspection failed'))
+    for tool in result['data']['tools']:
+        for process in tool.get('processes', []):
+            connected = process['connectedParameters']
+            if process['tool'] == 'analysis.Intersect' and 'in_features' in connected:
+                slots = process['wired']['in_features']
+                if isinstance(slots, list) and len(slots) % 2 == 0 and all(isinstance(slot, str) for slot in slots):
+                    process['inputRows'] = [{'featureVariable': feature, 'rankVariable': rank or None}
+                                            for feature, rank in zip(slots[::2], slots[1::2])]
+            if process['tool'] == 'management.MosaicToNewRaster' and 'input_rasters' in connected:
+                slots = process['wired']['input_rasters']
+                if isinstance(slots, list) and all(isinstance(slot, str) for slot in slots):
+                    process['inputRasters'] = {'mode': 'variable_list', 'variables': slots}
+                elif isinstance(slots, str):
+                    process['inputRasters'] = {'mode': 'multivalue_variable', 'variable': slots}
     return {**result['data'], 'note': 'Read-only .atbx metadata. Graph wiring is not evidence that installed tools, licenses or inputs are valid.'}

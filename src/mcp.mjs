@@ -29,7 +29,7 @@ const tools = [
   ['reconcile_outcome', 'Record an independently checked outcome and release this job’s resource quarantine. Provide the observed evidence and the current user authorization scope. The original operation key remains reserved.', { jobId: text, resolution: z.enum(['confirmed_applied', 'confirmed_not_applied', 'manual_cleanup_completed']), evidenceSummary: text, authorizationScope: text }, false],
   ['inspect_artifacts', 'Read recorded output provenance and independent check results for this job.', { jobId: text }, true],
   ['restore_operation', 'Prepare a compared restoration of a supported display operation. It preserves later edits to the affected value; run returned preparedId with a new operationKey.', { jobId: text, authorizationScope: text }, true],
-  ['read_capability', 'Run an admitted pure read and return its receipt and input evidence in one call. Use diagnose_error to classify Esri and control-plane failures.',
+  ['read_capability', 'Run an admitted pure read with a receipt and input evidence. Use explain_plan for spatial cost, carto_critic_review for layout checks, or diagnose_error for failure classification.',
     { capabilityId: text, arguments: args, authorizationScope: text, evidenceTier }, true],
   ['execute_operation', 'Start or recover an operation by its stable key. Pass capabilityId execute_gis_code to run a single CodeAct workflow with explicit inputPaths, outputPaths, and allowedTools.',
     { capabilityId: text, arguments: args, operationKey: z.string().min(1).max(200), checks: z.array(args).max(30).default([]),

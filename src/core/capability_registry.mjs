@@ -4,6 +4,23 @@ import { authoringDescriptions, authoringSchemas, authoringReads, helperActions 
 import { gpRequestSchema } from '../gp_contract.mjs';
 import { gpParameterFields, requireGpParameters } from './named_gp_params.mjs';
 import { codeActGpTools, codeActSchema } from './camel_sandbox.mjs';
+import { cartographySpecSchema } from './cartography_dsl.mjs';
+import { cartoCriticSchema } from './carto_critic.mjs';
+import { cimDiffSchema, cimMergeSchema } from './cim_diff.mjs';
+import { rftFusionSchema } from './rft_fusion.mjs';
+import { spatialEnvelopeSchema, spatialPlanSchema } from './spatial_explain.mjs';
+
+export const explainPlanSchema = z.strictObject({ plan: spatialPlanSchema });
+const analysisTools = [
+  ['compile_cartography_plan', 'Compile a geological or thematic statistical atlas specification into editable native layout steps, target CIM patches and backend-specific exports.', z.strictObject({ spec: cartographySpecSchema })],
+  ['diff_cim', 'Compile target CIM changes and guarded compensation from two JSON definitions. Optional defaults use JSON Pointers.', cimDiffSchema],
+  ['merge_cim_changes', 'Merge proposed and live CIM changes from a common base, preserve independent edits and report conflicting JSON Pointers.', cimMergeSchema],
+  ['carto_critic_review', 'Check an observed map layout and optional staged PDF. Review typed full-page/crop visual evidence and validate bounded visual patch proposals.', cartoCriticSchema],
+  ['compile_rft_fusion', 'Find eligible raster DAG segments and compile native Esri raster function templates with original sequential GP fallback.', rftFusionSchema],
+  ['explain_plan', 'Estimate vector or raster output and temporary bytes and report dangerous output size or spatial-envelope blocks.', explainPlanSchema],
+  ['validate_spatial_envelope', 'Check a coordinate reference system, measurement method, units and datum transformations for a spatial operation.', spatialEnvelopeSchema],
+].map(([id, description, schema]) => ({ id, description, schema, readOnly: true, local: true, localAnalysis: true,
+  recovery: 'Read-only analysis; its output is a plan, evidence, or a candidate change.' }));
 
 const geologyModelFile = {
   note: 'Synthetic format example only. Create a reviewed UTF-8 JSON file inside the project; replace every example with explicit user-supplied geological data. Values within the domain can extrapolate beyond observations.',
@@ -129,11 +146,11 @@ const builtins = [
   {
     id: 'worker.workflow',
     description: 'Execute an explicit acyclic graph of installed GP tools with named inputs, branched and multivalue dependencies, new outputs and a durable per-step report. Reuses the staged GP runner. Editable JSON, not a ModelBuilder toolbox.',
-    schema: z.strictObject({specPath:z.string().min(1),outputPath:z.string().min(1)}),
+    schema: z.strictObject({specPath:z.string().min(1),outputPath:z.string().min(1),spatialPlan:spatialPlanSchema.optional()}),
   },
   {
     id: 'worker.model_create',
-    description: 'Create a new editable .atbx from a staged JSON specification using the pinned Apache-2.0 generator. Supports typed intermediates, branched Merge, CollectValues, finite IterateCount, preconditions, true/false branches and bundled submodels. Creation does not execute the model; verify physical results separately.',
+    description: 'Create a new editable .atbx from a staged JSON specification using the pinned Apache-2.0 generator. Supports Intersect value-table rows, MosaicToNewRaster multivalue inputs, typed intermediates, branched Merge, CollectValues, finite IterateCount, preconditions, true/false branches and bundled submodels. Creation does not execute the model; verify physical results separately.',
     schema: z.strictObject({specPath:z.string().min(1),outputPath:z.string().min(1)}),
     details: { modelSpecFile: {format:'Staged UTF-8 JSON. Verified native cases include feature/table/raster chains, branched Merge, CollectValues, IterateCount with 0/1/3 physical outputs, IfValueIs true/false preconditions and bundled submodels. Set preconditions to earlier-output references, output_datatype for scalar intermediates, and submodels for nested loops. Other multivalue tools remain guarded. Creation does not execute tools; zero iterations may return a non-existing native template path that must never be accepted as an output.',references:'{{parameterName}} or {{step1}} for an earlier step output',example:{toolboxLabel:'Agent workflow',modelName:'BufferFeatures',parameters:[{name:'features',datatype:'feature_class'},{name:'result',datatype:'feature_class',direction:'Output'}],steps:[{tool:'analysis.Buffer',params:{in_features:'{{features}}',buffer_distance_or_field:'10 Meters'},output_param:'out_feature_class',output:'{{result}}'}]}} },
   },
@@ -307,7 +324,7 @@ export class CapabilityRegistry {
       this.register({ id, description, schema: authoringSchemas[id], readOnly: authoringReads.includes(id),
         helper: helperActions.includes(id), requiresConnectorAction: !helperActions.includes(id) });
     }
-    for (const entry of builtins) this.register(entry);
+    for (const entry of [...builtins, ...analysisTools]) this.register(entry);
   }
 
   register(entry) {
@@ -350,10 +367,10 @@ export class CapabilityRegistry {
   describe(id) {
     const entry = this.get(id);
     if (!entry) throw new Error('Unknown capability; search actual runtime catalog first');
-    const { description, schema, native, readOnly, details } = entry;
+    const { description, schema, native, readOnly, details, localAnalysis } = entry;
     return {
       id, description, ...(schema ? { schema: z.toJSONSchema(schema) } : {}),
-      ...(native ? { readOnly } : { scope: id.startsWith('worker.') ? 'Explicit file inputs; no live CURRENT state.' : 'Explicit process + expected native context.' }),
+      ...(native || localAnalysis ? { readOnly } : { scope: id.startsWith('worker.') ? 'Explicit file inputs; no live CURRENT state.' : 'Explicit process + expected native context.' }),
       ...details, recovery: this.recovery(id),
     };
   }
