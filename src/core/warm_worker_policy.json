@@ -1,0 +1,9 @@
+{
+  "modes": [
+    "catalog", "extensions", "describe", "verify", "dataset_schema", "raster_statistics",
+    "command_catalog", "gp", "reproject", "geometry_audit", "drillhole_intake", "drillhole_trace",
+    "section", "contacts", "model_section", "schema_clone", "topology_audit"
+  ],
+  "standardGpAliases": ["analysis", "management", "conversion", "cartography", "stats", "editing", "sa", "3d"],
+  "externalToolOrModel": "\\.(?:pyt|tbx|atbx|dlpk|emd)\\b"
+}

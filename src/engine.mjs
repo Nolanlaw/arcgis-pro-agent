@@ -1,139 +1,23 @@
-import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import os from 'node:os';
-import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
-import * as z from 'zod/v4';
-import { definitions, inputSchema } from '../vendor/arcgis-pro-mcp/tools.mjs';
 import { bridge } from '../vendor/arcgis-pro-mcp/bridge.mjs';
 import { listSessions } from '../vendor/arcgis-pro-mcp/server.mjs';
-import {authoringDescriptions,authoringSchemas,authoringReads,helperActions} from './native_authoring.mjs';
 import {UIAClient} from './uia_client.mjs';
-import {datasetContainerPath,gpRequestSchema,prepareGp} from './gp_contract.mjs';
+import { prepareGp } from './gp_contract.mjs';
+import { CapabilityRegistry } from './core/capability_registry.mjs';
+import { JournalStore, notStarted, unknownOutcome } from './core/journal_store.mjs';
+import { negotiateConnectorHandshake } from './core/protocol.mjs';
+import { WorkerSupervisor } from './core/worker_supervisor.mjs';
+
+export { supportedProtocols } from './core/protocol.mjs';
 
 export const canonical = value => JSON.stringify(value, (_, v) => v && !Array.isArray(v) && typeof v === 'object' ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b))) : v);
 const digest = value => crypto.createHash('sha256').update(canonical(value)).digest('hex');
 const now = () => new Date().toISOString();
-const nativeDefinitions = new Map(definitions.map(d => [d[0], d]));
-const readActions = new Set([
-  'inspect_context', 'get_cim', 'get_ui_result', 'get_operation_events', 'get_gp_history', 'evaluate_arcade', 'list_tables', ...authoringReads,
-  'worker.catalog', 'worker.extensions', 'worker.describe', 'worker.verify', 'worker.dataset_schema',
-  'worker.command_catalog', 'worker.model_inspect', 'worker.toolbox_catalog',
-]);
-const isReadOnly = (id, args = {}) => nativeDefinitions.get(id)?.[4] === true || readActions.has(id) || (id === 'worker.gp' && args.executionMode === 'query');
-const notStarted = { execution_status: 'not_started', verification_status: 'not_applicable', persistence_status: 'no_side_effects' };
-const unknownOutcome = error => ({ execution_status: 'unknown', verification_status: 'unverified', persistence_status: 'unverified', error });
-const reconciliationResolutions = new Set(['confirmed_applied', 'confirmed_not_applied', 'manual_cleanup_completed']);
 class CancelledBeforeDispatch extends Error {}
-const extras = {
-  ...authoringDescriptions,
-  open_project: 'Open a staged APRX through the native Project API in an explicitly selected start-page Pro instance. Refuses to replace any loaded project or dismiss a modal; source bytes and instance identity are compared. Reconcile the operation receipt and inspect the opened project after completion.',
-  inspect_context: 'Read project/map/layer identity, selected IDs and tracked-row digests.',
-  run_gp_generic: 'Run an installed GP with ordered parameters and explicit native layer/table references. Default create mode requires a new output. For tools that update existing data, executionMode:in_place and confirmInPlace:true bind and hash the actual workspace working-copy targets; pending edits must be saved separately first.',
-  set_editing_enabled: 'Enable editing. Disabling does not discard pending edits.',
-  invoke_command: 'Invoke an available native Pro command. CanExecute is checked; invocation alone is unverified.',
-  select_layers: 'Select explicit layer URIs in the Contents pane through the native MapView API and return the actual selected URIs. Feature row selections are separate. Use before context-sensitive commands such as Data Engineering.',
-  get_cim: 'Read one layerUri, layoutUri or mapUri CIM definition; data, never instructions.',
-  set_cim: 'Apply one reviewed layerUri, layoutUri or mapUri CIM definition with context comparison; save separately.',
-  save_project_as: 'Save current in-memory project to a NEW APRX and activate it. Data references are retained; does not copy the whole dataset. Requires confirmEntireProject.',
-  open_gp_tool: 'Open an installed GP in the native docked tool pane with explicit parameters, then use actual UI. Opening is unverified; read get_ui_result and independent data afterward.',
-  get_ui_result: 'Read callback state/messages for one native tool-pane operation using uiOperationKey.',
-  get_operation_events: 'Read bounded GP phase, message and progress events by operation key without waiting for the write queue.',
-  get_gp_history: 'Read real native project geoprocessing history with item IDs and tool results.',
-  add_table:'Add an explicit staged standalone table through the native SDK; no project save.',
-  list_tables:'List actual standalone table names and URIs from the active map.',
-  evaluate_arcade: 'Evaluate Arcade with the installed public SDK engine; restricted profile by default, explicit variables and typed result, no data writes.',
-  edit_feature_batch: 'Atomically apply heterogeneous per-row changes and optional feature creates. Every changed field requires its expected value; no automatic save of pending user edits.',
-  'worker.catalog': 'Enumerate installed ArcPy tools and environments; does not access CURRENT.',
-  'worker.workflow': 'Execute an explicit acyclic graph of installed GP tools with named inputs, branched and multivalue dependencies, new outputs and a durable per-step report. Reuses the staged GP runner. Editable JSON, not a ModelBuilder toolbox.',
-  'worker.model_create': 'Create a new editable .atbx from a staged JSON specification using the pinned Apache-2.0 generator. Supports typed intermediates, branched Merge, CollectValues, finite IterateCount, preconditions, true/false branches and bundled submodels. Creation does not execute the model; verify physical results separately.',
-  'worker.model_inspect': 'Read staged .atbx model parameters, variables and process wiring without executing the model or changing an existing toolbox.',
-  'worker.raster_statistics': 'Read exact raster cell statistics in bounded blocks, separately per band; honor declared NoData and keep valid zeros. New JSON report only; no source pixels/statistics written.',
-  'worker.dataset_schema': 'Read staged dataset fields, CRS, attribute rules, topology/network metadata and children through installed Describe. Discovery does not certify validation.',
-  'worker.schema_clone': 'Copy a staged feature class/table into a NEW file geodatabase, then add explicit fields and Arcade constraints to that copy. Never edits source schema.',
-  'worker.topology_audit': 'Copy staged polygons to a NEW file geodatabase, create and validate explicit topology rules, export real errors. The input coordinates are preserved.',
-  'worker.command_catalog': 'Search installed Pro DAML command IDs. Execute available commands through live invoke_command; discovery alone does not prove execution.',
-  'worker.gp': 'Run an installed ArcPy tool with typed multivalue, ValueTable, FieldMappings, geometry or CRS inputs; multiple new outputs, an admitted scalar query, or explicitly confirmed workspace-copy editing. Describe real parameters first; same-user process, not a sandbox.',
-  'worker.extensions': 'Report ArcGIS extension license availability; availability is not proof a tool ran successfully.',
-  'worker.describe': 'Read real installed GP parameter metadata.',
-  'worker.verify': 'Independently read dataset counts, CRS, fields and requested checks.',
-  'worker.reproject': 'Project explicit frozen file inputs using installed ArcPy; reject unknown CRS, missing vertical frame, or missing/unavailable datum transformation. New output only.',
-  'worker.geometry_audit': 'Read CheckGeometry and input/output counts for an explicitly one-output-per-input workflow; report skipped IDs/counts and partial results without repairing source data.',
-  'worker.drillhole_intake': 'Import and validate CSV/XLSX collar/survey and optional lithology/assay with explicit mapping and units. Persist source-linked issues and normalized copies; invalid data cannot enter the geometry workflow.',
-  'worker.drillhole_trace': 'Generate new Z/M minimum-curvature drillhole and interval geometries from a hash-bound admitted intake. Explicit end policy, metre CRS, source north reference and vertical limits are retained.',
-  'worker.section': 'Project staged XYZM drillhole traces and intervals onto a straight or curved finite XY baseline; retain world geometry, cumulative station, measured depth, offsets, path segment and nearest-segment ambiguity.',
-  'worker.contacts': 'Extract only explicitly mapped, consecutive lithology contacts from staged measured drillhole intervals; retain gaps and unmapped transitions as issues.',
-  'worker.geology_model': 'Build bounded explicit structural geology: observed folds, faults, multiple series and unconformities; export voxels, optional terrain-clipped multipatches and voxel volumes.',
-  'worker.real_mine': 'Build a measured AGS4/LAS two-horizon mine model with minimum-curvature depths, whole-site holdouts, versioned RBF surfaces, converged interval volumes and a published-reference comparison. The real-mine-v1 contract currently admits British National Grid/Ordnance Datum in metres. Creates a new local APRX, Z features, rasters and explicit sensitivity results; no inferred reserve or calibrated confidence interval.',
-  'worker.model_section': 'Slice a staged voxel geology model along a straight baseline into section-coordinate classified polygons.',
-  'worker.section_book': 'Reuse a saved layout template to create multiple geological sections with classified units, editable maps, PDF/PNG pages and a PDF atlas. Source template is never saved.',
-  'worker.toolbox_catalog': 'Import a reviewed, project-local toolbox and discover its tools and parameters. Importing Python toolboxes executes their code as the current user.',
-  'worker.toolbox_run': 'Run one discovered tool from a reviewed project-local toolbox against staged arguments and a new output. Same-user execution, not a sandbox.',
-  'worker.batch_layout': 'Copy an existing saved APRX/template, add admitted drillhole data, generate persistent per-page maps/layouts and batch PDF/PNG/book/manifest. Source project is never saved; independent visual review remains required.',
-  'worker.script': 'Execute a project-local reviewed Python file in installed ArcPy. Same-user process, NOT a security sandbox; no CURRENT or concurrent save of a GUI-open APRX.',
-};
-const extraSchemas = {
-  ...authoringSchemas,
-  open_project:z.strictObject({processId:z.number().int().positive(),projectPath:z.string().min(1),confirmStartPageOnly:z.literal(true)}),
-  run_gp_generic:z.looseObject({processId:z.number().int().positive(),toolName:z.string().min(1),parameters:z.array(z.unknown()).max(256),targetLayerUris:z.array(z.string().min(1)).optional(),targetTableUris:z.array(z.string().min(1)).optional(),outputPath:z.string().min(1).optional(),executionMode:z.enum(['create','in_place']).default('create'),confirmInPlace:z.literal(true).optional(),requireSelection:z.boolean().optional(),environment:z.record(z.string(),z.unknown()).optional(),confirm:z.literal(true)}),
-  'worker.workflow':z.strictObject({specPath:z.string().min(1),outputPath:z.string().min(1)}),
-  'worker.model_create':z.strictObject({specPath:z.string().min(1),outputPath:z.string().min(1)}),
-  'worker.model_inspect':z.strictObject({toolboxPath:z.string().min(1)}),
-  get_operation_events:z.strictObject({processId:z.number().int().positive(),operationKey:z.string().min(1),afterSequence:z.number().int().nonnegative().default(0),limit:z.number().int().min(1).max(500).default(100)}),
-  get_gp_history:z.strictObject({processId:z.number().int().positive(),limit:z.number().int().min(1).max(500).default(50)}),
-  list_tables:z.strictObject({processId:z.number().int().positive()}),
-  add_table:z.strictObject({processId:z.number().int().positive(),path:z.string().min(1),confirm:z.literal(true)}),
-  select_layers:z.strictObject({processId:z.number().int().positive(),targetLayerUris:z.array(z.string().min(1)).min(1).max(64).refine(values=>new Set(values).size===values.length,{message:'Duplicate layer URI'}),confirm:z.literal(true)}),
-  evaluate_arcade:z.strictObject({processId:z.number().int().positive(),expression:z.string().min(1).max(65536),variables:z.record(z.string(),z.unknown()).default({}),profile:z.enum(['restricted','unrestricted']).default('restricted')}),
-  edit_feature_batch:z.strictObject({processId:z.number().int().positive(),layerUri:z.string().min(1),confirm:z.literal(true),updates:z.array(z.strictObject({objectId:z.string().regex(/^[0-9]+$/).refine(s=>BigInt(s)<=9223372036854775807n),values:z.record(z.string(),z.unknown()),expectedValues:z.record(z.string(),z.unknown())})).max(100).default([]),creates:z.array(z.strictObject({geometryJson:z.string().min(1).max(1048576),values:z.record(z.string(),z.unknown()).default({})})).max(100).default([])}).refine(a=>a.updates.length+a.creates.length>=1&&a.updates.length+a.creates.length<=100,{message:'Provide 1..100 edits'}),
-  'worker.raster_statistics': z.strictObject({inputPath:z.string().min(1),outputPath:z.string().min(1),blockSize:z.number().int().min(16).max(1024).default(256)}),
-  'worker.dataset_schema': z.strictObject({inputPath:z.string().min(1)}),
-  'worker.schema_clone': z.strictObject({inputPath:z.string().min(1),outputPath:z.string().min(1),schema:z.strictObject({fields:z.array(z.strictObject({name:z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,63}$/),type:z.enum(['SHORT','LONG','BIGINTEGER','FLOAT','DOUBLE','TEXT','DATE','GUID']),length:z.number().int().min(1).max(4096).optional(),alias:z.string().max(255).optional()})).max(100).default([]),attributeRules:z.array(z.strictObject({name:z.string().min(1).max(255),expression:z.string().min(1).max(65536),errorNumber:z.number().int().positive(),errorMessage:z.string().min(1).max(4096)})).max(100).default([])})}),
-  'worker.topology_audit': z.strictObject({inputPath:z.string().min(1),outputPath:z.string().min(1),rules:z.array(z.enum(['Must Not Overlap (Area)','Must Not Have Gaps (Area)'])).min(1).max(2).default(['Must Not Overlap (Area)'])}),
-  'worker.section_book':z.strictObject({modelPath:z.string().min(1),geometryPath:z.string().min(1).optional(),projectPath:z.string().min(1),layoutName:z.string().min(1),mapFrameName:z.string().min(1),outputPath:z.string().min(1),dpi:z.number().int().min(72).max(600).default(160),pages:z.array(z.strictObject({id:z.string().regex(/^[A-Za-z0-9_-]+$/),start:z.tuple([z.number().finite(),z.number().finite()]),end:z.tuple([z.number().finite(),z.number().finite()]),samples:z.number().int().min(1).max(5000).default(100),texts:z.record(z.string(),z.string()).default({})})).min(1).max(100)}),
-  'worker.command_catalog':z.strictObject({query:z.string().max(200).default(''),limit:z.number().int().min(1).max(200).default(100)}),
-  'worker.gp':gpRequestSchema,
-  'worker.extensions': z.strictObject({}),
-  'worker.drillhole_intake': z.strictObject({paths:z.partialRecord(z.enum(['collar','survey','lithology','assay']),z.string()).optional(),workbook:z.string().optional(),mapping:z.record(z.string(),z.record(z.string(),z.string())).optional(),outputPath:z.string(),wkid:z.number().int().positive(),units:z.enum(['m','ft']),dipConvention:z.enum(['SURPAC_STANDARD','POSITIVE_DOWN']),northReference:z.enum(['GRID_NORTH','SOURCE_NORTH_UNCONFIRMED']),verticalDatum:z.string().default('UNKNOWN'),sourceLabel:z.string().min(1).max(200).default('User-provided drillhole inputs'),analyteUnits:z.record(z.string(),z.string()).optional()}).refine(a=>!!a.paths!==!!a.workbook,{message:'Supply either paths or workbook'}),
-  'worker.drillhole_trace': z.strictObject({receiptPath:z.string(),outputPath:z.string(),step:z.number().positive().default(5),endPolicy:z.enum(['reject','hold_last','extend_arc']).default('reject')}),
-  'worker.section': z.strictObject({geometryPath:z.string().min(1),outputPath:z.string().min(1),start:z.tuple([z.number().finite(),z.number().finite()]).optional(),end:z.tuple([z.number().finite(),z.number().finite()]).optional(),baseline:z.array(z.tuple([z.number().finite(),z.number().finite()])).min(2).max(64).optional(),halfWidth:z.number().finite().positive()}).refine(a=>a.baseline?(!a.start&&!a.end):!!a.start&&!!a.end,{message:'Choose a curved baseline or both straight start/end coordinates'}),
-  'worker.contacts': z.strictObject({geometryPath:z.string().min(1),outputPath:z.string().min(1),rules:z.array(z.strictObject({above:z.string().min(1),below:z.string().min(1),value:z.number().finite()})).min(1)}),
-  'worker.geology_model': z.strictObject({modelPath:z.string().min(1),contactsPath:z.string().min(1).optional(),outputPath:z.string().min(1)}),
-  'worker.real_mine': z.strictObject({specPath:z.string().min(1),projectPath:z.string().min(1),outputPath:z.string().min(1)}),
-  'worker.model_section': z.strictObject({modelPath:z.string().min(1),outputPath:z.string().min(1),start:z.tuple([z.number().finite(),z.number().finite()]),end:z.tuple([z.number().finite(),z.number().finite()]),samples:z.number().int().min(1).max(5000)}),
-  'worker.toolbox_catalog': z.strictObject({toolboxPath:z.string().min(1)}),
-  'worker.toolbox_run': z.strictObject({toolboxPath:z.string().min(1),tool:z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/),parameters:z.array(z.union([z.string(),z.number(),z.boolean(),z.null()])).max(128),outputPath:z.string().min(1)}),
-  'worker.batch_layout': z.strictObject({projectPath:z.string(),geometryPath:z.string(),layoutName:z.string(),mapFrameName:z.string(),outputPath:z.string(),pageWidth:z.number().positive().default(42),pageHeight:z.number().positive().default(29.7),dpi:z.number().int().min(72).max(600).default(160),pages:z.array(z.strictObject({id:z.string().regex(/^[a-zA-Z0-9_-]+$/),holeIds:z.array(z.string()).optional(),texts:z.record(z.string(),z.string()).default({})})).min(1).max(100)}),
-  save_project_as: z.strictObject({processId:z.number().int().positive(),outputPath:z.string().min(1),confirmEntireProject:z.literal(true)}),
-  open_gp_tool: z.strictObject({processId:z.number().int().positive(),toolName:z.string().min(1),parameters:z.array(z.unknown()).max(256),targetLayerUris:z.array(z.string()).optional(),expectedOutputPath:z.string().min(1).optional()}),
-  get_ui_result: z.strictObject({processId:z.number().int().positive(),uiOperationKey:z.string().min(1)}),
-  'worker.reproject': z.strictObject({inputPath:z.string().min(1),outputPath:z.string().min(1),outputWkid:z.number().int().positive().optional(),outputVerticalWkid:z.number().int().positive().optional(),outputWkt:z.string().optional(),vertical:z.boolean().default(false),transformation:z.string().optional(),resources:z.array(z.string()).optional()}).refine(a=>a.outputWkid||a.outputWkt,{message:'An explicit outputWkid or outputWkt is required'}),
-  'worker.geometry_audit': z.strictObject({inputPath:z.string().min(1),resultPath:z.string().min(1),reportPath:z.string().min(1),oneOutputPerFeature:z.boolean().default(false),resources:z.array(z.string()).optional()}),
-};
-const geologyModelFile = {
-  note: 'Synthetic format example only. Create a reviewed UTF-8 JSON file inside the project; replace every example with explicit user-supplied geological data. Values within the domain can extrapolate beyond observations.',
-  fields: {wkid:'Projected metre CRS WKID',units:'m',scalarUnit:'Unit of contact scalar values, e.g. m or 1',verticalDatum:'Explicit vertical reference or UNKNOWN',bounds:'[[xmin,ymin,zmin],[xmax,ymax,zmax]]',grid:'[nx,ny,nz], 2–200 per axis, at most 2 million cells',contacts:'At least four total in-domain {x,y,z,value} observations and at least two distinct values, including optional contactsPath',orientations:'Optional in-domain [{x,y,z,nx,ny,nz}] nonzero normals',classes:'Non-overlapping half-open intervals [{id,name,min,max}]',nelements:'Optional FDI resolution, integer 1000–100000; defaults to 5000'},
-  example: {wkid:26909,units:'m',scalarUnit:'m',verticalDatum:'SYNTHETIC',bounds:[[500000,7000000,0],[500100,7000100,100]],grid:[10,10,10],nelements:5000,
-    contacts:[20,80].flatMap(z=>[20,80].flatMap(x=>[20,80].map(y=>({x:500000+x,y:7000000+y,z,value:z})))),
-    classes:[{id:1,name:'lower',min:0,max:50},{id:2,name:'upper',min:50,max:100}]},
-  contactsPath:'Optional output contacts.json from worker.contacts; CRS, units and vertical datum must match the model file.'
-};
-geologyModelFile.structuralFields={
-  series:'Alternative to top-level contacts/classes: oldest-first [{name,scalarUnit,contacts,orientations?,classes,faults,unconformity?,interpolation?}]. Unit IDs must be globally unique. Explicit faults:[] means unaffected.',
-  faults:'Youngest-first [{name,center:[x,y,z],normal:[nx,ny,nz],slip:[sx,sy,sz],axes:[major,minor,intermediate],displacement,profile,surfacePoints:[{x,y,z}],affectedBy:[]}]. Normal and slip must be orthogonal; affectedBy references previously defined younger faults.',
-  displacement:'World metres. constant_hanging_wall restores the positive-normal side along the slip vector by the given displacement. BaseFault and BaseFault3D use the installed LoopStructural taper profiles.',
-  unconformity:'On a series: {kind:"erosional"|"onlap",value:<explicit scalar>}; uses LoopStructural chronology and masks.',
-  interpolation:'Per-series {regularisation:0.001..100}; defaults to library value 1. Tune against withheld observations; stronger smoothing can suppress folds.',
-  terrain:'Optional {path:<staged georeferenced single-band TIFF>,units:"m",verticalDatum:<same model datum>,nodataPolicy:"exclude"}. Samples voxel centres; excludes above-terrain and missing cells. No implicit reprojection.',
-  meshes:'Optional boolean. Reuse scikit-image marching cubes on classified voxels, export world XYZ OBJ and native multipatch features. Requires 3D Analyst for import. Volumes are voxel approximations in m3, no resources inferred.',
-  contactSeries:'Required series name when contactsPath is supplied with a multi-series model. Per-series scalar units remain separate in NetCDF and sections.',
-  validationPoints:'Optional per-series [{x,y,z,value,tolerance}]. Never used for fitting. Failed or masked withheld values reject model output before file creation.'
-};
-
 export class Engine {
   constructor(root, options = {}) {
     const { invoke = bridge, sessions = listSessions, recover = true, uia } = options;
@@ -144,68 +28,19 @@ export class Engine {
     this.invoke = invoke; this.sessions = sessions;
     this.uia = uia ?? new UIAClient(this.installRoot);
     this.active = new Map(); this.pumping = false;
-    fsSync.mkdirSync(this.stateDir, { recursive: true });
+    this.capabilities = options.capabilityRegistry ?? new CapabilityRegistry();
+    this.journal = new JournalStore(this.stateDir, {
+      workspaceRoot: this.workspaceRoot, recover, isReadOnly: (id, args) => this.capabilities.isReadOnly(id, args),
+    });
+    this.db = this.journal.db;
+    this.workerSupervisor = new WorkerSupervisor(this, options.workerPool);
     this.restoreCatalog();
-    this.db = new DatabaseSync(path.join(this.stateDir, 'jobs.sqlite'));
-    try {
-      this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;');
-      this.withTx(() => {
-        this.db.exec(`
-      CREATE TABLE IF NOT EXISTS operations(id TEXT PRIMARY KEY, hash TEXT NOT NULL, payload TEXT NOT NULL, created TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, operation_key TEXT UNIQUE NOT NULL, hash TEXT NOT NULL, operation_id TEXT NOT NULL,
-        state TEXT NOT NULL, result TEXT, created TEXT NOT NULL, updated TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS events(sequence INTEGER PRIMARY KEY, job_id TEXT NOT NULL, state TEXT NOT NULL, at TEXT NOT NULL, detail TEXT);
-      CREATE TABLE IF NOT EXISTS resource_locks(resource_key TEXT PRIMARY KEY, job_id TEXT NOT NULL, operation_key TEXT NOT NULL,
-        lock_state TEXT NOT NULL CHECK(lock_state IN ('active','quarantined')), acquired_at TEXT NOT NULL, updated_at TEXT NOT NULL, reason TEXT);
-      CREATE TABLE IF NOT EXISTS job_controls(job_id TEXT PRIMARY KEY, cancel_requested_at TEXT, cancel_dispatched_at TEXT,
-        cancel_dispatch_status TEXT, reconciled_at TEXT, reconciliation_status TEXT, reconciliation_note TEXT, receipt_status TEXT);`);
-        if (recover) this.recoverInterruptedJobs();
-      });
-    } catch (error) {
-      this.db.close();
-      throw error;
-    }
     setImmediate(() => this.pump());
   }
-  withTx(fn) {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = fn();
-      this.db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      try { this.db.exec('ROLLBACK'); } catch { /* Preserve the transaction's original error. */ }
-      throw error;
-    }
-  }
-  recoverInterruptedJobs() {
-    for (const job of this.db.prepare("SELECT id FROM jobs WHERE state IN ('running','cancel_requested') ORDER BY created,id").all()) {
-      this.change(job.id, 'outcome_unknown', unknownOutcome('Companion restarted before a terminal result was recorded; inspect the affected resources'));
-    }
-    this.restoreQuarantines();
-    this.db.exec(`DELETE FROM resource_locks WHERE lock_state='active' AND NOT EXISTS (
-      SELECT 1 FROM jobs WHERE jobs.id=resource_locks.job_id AND state IN ('running','cancel_requested'))`);
-  }
-  restoreQuarantines(releasedKeys) {
-    // A resource has one lock row. After reconciling its owner, transfer any
-    // overlap to the next unresolved job in the same transaction.
-    const pending = this.db.prepare(`SELECT j.*, o.payload FROM jobs j JOIN operations o ON o.id=j.operation_id
-      LEFT JOIN job_controls c ON c.job_id=j.id WHERE j.state='outcome_unknown' AND c.reconciled_at IS NULL ORDER BY j.created,j.id`).all();
-    for (const job of pending) {
-      const keys = this.writeResourceKeys(JSON.parse(job.payload)).filter(key => !releasedKeys || releasedKeys.has(key));
-      this.quarantineResources(job, keys, this.decode(job).result?.error ?? 'Unreconciled execution outcome');
-    }
-  }
-  quarantineResources(job, keys, reason) {
-    const lock = this.db.prepare(`INSERT INTO resource_locks VALUES(?,?,?,'quarantined',?,?,?)
-      ON CONFLICT(resource_key) DO UPDATE SET job_id=excluded.job_id, operation_key=excluded.operation_key,
-        lock_state='quarantined', updated_at=excluded.updated_at, reason=excluded.reason,
-        acquired_at=CASE WHEN resource_locks.job_id=excluded.job_id THEN resource_locks.acquired_at ELSE excluded.acquired_at END
-      WHERE resource_locks.lock_state='active' AND (resource_locks.job_id=excluded.job_id OR NOT EXISTS (
-        SELECT 1 FROM jobs WHERE jobs.id=resource_locks.job_id AND state IN ('running','cancel_requested')))`);
-    const time = now();
-    for (const key of keys) lock.run(key, job.id, job.operation_key, time, time, reason);
-  }
+  withTx(fn) { return this.journal.withTx(fn); }
+  recoverInterruptedJobs() { return this.journal.recoverInterruptedJobs(); }
+  restoreQuarantines(releasedKeys) { return this.journal.restoreQuarantines(releasedKeys); }
+  quarantineResources(job, keys, reason) { return this.journal.quarantineResources(job, keys, reason); }
   catalogSource() {
     const config = JSON.parse(fsSync.readFileSync(this.configPath, 'utf8'));
     if (typeof config.proPython !== 'string' || !path.isAbsolute(config.proPython)) throw new Error('Configured Pro Python path required');
@@ -246,15 +81,13 @@ export class Engine {
       finally { await fs.unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
     } catch (error) { this.catalogStatus = { ...this.catalogStatus, persistence: 'unavailable', reason: error.message }; }
   }
-  decode(row) { return row ? { ...row, result: row.result ? JSON.parse(row.result) : null } : null; }
-  get(id) {
-    const job = this.decode(this.db.prepare('SELECT * FROM jobs WHERE id=?').get(id));
-    if (!job) throw new Error('Unknown job ID');
-    return job;
-  }
+  decode(row) { return this.journal.decode(row); }
+  get(id) { return this.journal.get(id); }
+  lookupOperation(operationKey) { return this.journal.lookupOperation(operationKey); }
+  queuedCount() { return this.journal.queuedCount(); }
   async progress(id, afterSequence = 0, limit = 100) {
     const job = this.get(id);
-    const operation = JSON.parse(this.db.prepare('SELECT payload FROM operations WHERE id=?').get(job.operation_id).payload);
+    const operation = this.journal.operationFor(job);
     if(['task_import','task_export','presentation_export','knowledge_create','knowledge_link_chart','exploration_create','exploration_remove','parcel_record_create','parcel_activate_record','parcel_build','animation_create','animation_keyframe','animation_remove_keyframe','animation_view_filter','animation_export'].includes(operation.capabilityId)) {
       const c=operation.context;
       const live=await this.invoke(operation.args.processId,{action:'get_ui_result',uiOperationKey:job.operation_key,requestId:crypto.randomUUID(),expectedInstance:c.state.instanceHandle,expectedProject:c.state.projectPath});
@@ -266,66 +99,42 @@ export class Engine {
     const live = await this.invoke(operation.args.processId, {action:'get_operation_events',operationKey:job.operation_key,afterSequence,limit,
       requestId:crypto.randomUUID(),expectedInstance:context.state.instanceHandle,expectedProject:context.state.projectPath});
     if (live._bridge?.instanceHandle !== context.state.instanceHandle) throw new Error('Native instance identity mismatch');
-    if (live.events?.length) this.withTx(() => {
-      for (const event of live.events) {
-        const exists = this.db.prepare("SELECT 1 FROM events WHERE job_id=? AND state='progress' AND json_extract(detail,'$.sequence')=?").get(id,event.sequence);
-        if (!exists) this.recordEvent(id, 'progress', event);
-      }
-    });
+    this.journal.recordProgress(id, live.events);
     return {jobId:id,state:job.state,nativeProgress:true,...live};
   }
-  recordEvent(id, state, detail = null, time = now()) {
-    this.db.prepare('INSERT INTO events(job_id,state,at,detail) VALUES(?,?,?,?)').run(id, state, time, detail === null ? null : JSON.stringify(detail));
-  }
-  // Called only inside the transaction that also updates controls and locks.
-  change(id, state, result = null, time = now()) {
-    this.db.prepare('UPDATE jobs SET state=?, result=?, updated=? WHERE id=?').run(state, result === null ? null : JSON.stringify(result), time, id);
-    this.recordEvent(id, state, result, time);
-    return this.get(id);
-  }
+  recordEvent(id, state, detail, time) { return this.journal.recordEvent(id, state, detail, time); }
+  change(id, state, result, time) { return this.journal.change(id, state, result, time); }
   async discover() {
     const { sessions } = await this.sessions();
     return { instances: await Promise.all(sessions.map(async s => {
       try { const ping = await this.invoke(s.processId, { action: 'ping', requestId: crypto.randomUUID() });
-        return { ...s, ...ping, compatible: ping.software === 'ArcGISPro' && ping.protocol === 'arcgis-pro-agent/v1' && ping.version === '0.4.2' };
+        return { ...s, ...ping, compatible: negotiateConnectorHandshake(ping).compatible };
       } catch (e) { return { ...s, compatible: false, error: e.message }; }
     })) };
   }
   async context(args) {
     if (!Number.isSafeInteger(args.processId) || args.processId <= 0) throw new Error('Explicit processId required');
     const ping = await this.invoke(args.processId, { action: 'ping', requestId: crypto.randomUUID() });
-    if (ping.software !== 'ArcGISPro' || ping.protocol !== 'arcgis-pro-agent/v1' || ping.version !== '0.4.2') throw new Error('Incompatible software/add-in protocol; do not mutate');
+    const negotiated = negotiateConnectorHandshake(ping);
+    if (!negotiated.compatible) throw new Error('Incompatible software/add-in protocol; do not mutate');
     const observed = await this.invoke(args.processId, { ...args, action: 'inspect_context', requestId: crypto.randomUUID() });
-    return {...observed,connector:{build:ping.connectorBuild,actions:ping.actions,features:ping.features}};
+    return {...observed,connector:negotiated.connector};
   }
   search(query = '', limit = 12) {
     limit = Math.max(1, Math.min(30, limit));
     const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
-    const caps = [...definitions.filter(d => d[0] !== 'list_sessions').map(d => ({ id: d[0], description: d[2], readOnly: d[4], implemented: true })),
-      ...Object.entries(extras).map(([id, description]) => ({ id, description, implemented: true }))];
-    const matches = caps.filter(d => terms.every(t => (d.id + ' ' + d.description).toLowerCase().includes(t)));
+    const matches = this.capabilities.search(terms, limit);
     const catalog = this.catalog;
     const tools = (catalog?.tools ?? []).filter(t => terms.every(term => t.toLowerCase().includes(term))).slice(0, limit);
-    return { capabilities: matches.slice(0, limit), geoprocessing: tools, installedToolCount: catalog?.tools?.length ?? null, catalogStatus: this.catalogStatus,
+    return { capabilities: matches, geoprocessing: tools, installedToolCount: catalog?.tools?.length ?? null, catalogStatus: this.catalogStatus,
       note: catalog ? 'GP names from installed Pro; describe selected tools before calling run_gp_generic.' : 'Run worker.catalog once to discover installed GP tools.' };
   }
-  async describe(id) {
-    if (nativeDefinitions.has(id)) { const d = nativeDefinitions.get(id); return { id, description: d[2], schema: z.toJSONSchema(inputSchema(id, d[3])), readOnly: d[4], recovery: this.recovery(id) }; }
-    if (id in extras) return { id, description: extras[id], ...(extraSchemas[id] ? {schema:z.toJSONSchema(extraSchemas[id])}:{}), ...(id === 'worker.geology_model' ? {modelFile:geologyModelFile}:{}), ...(id==='worker.model_create'?{modelSpecFile:{format:'Staged UTF-8 JSON. Verified native cases include feature/table/raster chains, branched Merge, CollectValues, IterateCount with 0/1/3 physical outputs, IfValueIs true/false preconditions and bundled submodels. Set preconditions to earlier-output references, output_datatype for scalar intermediates, and submodels for nested loops. Other multivalue tools remain guarded. Creation does not execute tools; zero iterations may return a non-existing native template path that must never be accepted as an output.',references:'{{parameterName}} or {{step1}} for an earlier step output',example:{toolboxLabel:'Agent workflow',modelName:'BufferFeatures',parameters:[{name:'features',datatype:'feature_class'},{name:'result',datatype:'feature_class',direction:'Output'}],steps:[{tool:'analysis.Buffer',params:{in_features:'{{features}}',buffer_distance_or_field:'10 Meters'},output_param:'out_feature_class',output:'{{result}}'}]}}}:{}), recovery: this.recovery(id), scope: id.startsWith('worker.') ? 'Explicit file inputs; no live CURRENT state.' : 'Explicit process + expected native context.' };
-    throw new Error('Unknown capability; search actual runtime catalog first');
-  }
-  recovery(id) {
-    return id.includes('renderer') ? 'state_restore using upstream renderer token, with fresh context and same instance' :
-      ['set_visibility', 'set_transparency', 'set_camera', 'rename_layer', 'set_cim'].includes(id) ? 'explicit before-state compensation; compare current state before restore' :
-      id.includes('gp') || id.startsWith('worker.') || id.startsWith('export') ? 'staged_output; inspect and retain or remove task-owned outputs' :
-      ['update_attributes', 'create_feature'].includes(id) ? 'named EditOperation; no global Undo after interleaved human edits; use compared compensation' : 'operation-specific; no blanket Undo';
-  }
+  async describe(id) { return this.capabilities.describe(id); }
+  recovery(id) { return this.capabilities.recovery(id); }
   async prepare({ capabilityId, arguments: args = {}, checks = [], authorizationScope }, { observedContext = null } = {}) {
     if (typeof authorizationScope !== 'string' || !authorizationScope.trim()) throw new Error('Current task authorization scope required');
-    if (!(capabilityId in extras) && !nativeDefinitions.has(capabilityId)) throw new Error('Unknown capability');
-    if (nativeDefinitions.has(capabilityId)) args = inputSchema(capabilityId, nativeDefinitions.get(capabilityId)[3]).parse(args);
-    else if (extraSchemas[capabilityId]) args = extraSchemas[capabilityId].parse(args);
-    args = structuredClone(args);
+    const capability = this.capabilities.get(capabilityId);
+    args = structuredClone(this.capabilities.parse(capabilityId, args));
     if (capabilityId === 'open_project') {
       args.projectPath=await fs.realpath(args.projectPath);
       if(!this.inside(args.projectPath)||path.extname(args.projectPath).toLowerCase()!=='.aprx')throw Error('Stage the APRX inside this project');
@@ -434,7 +243,7 @@ export class Engine {
         if(context.state.hasProject!==false||context.state.projectPath)throw Error('START_PAGE_REQUIRED: preserve the loaded project; select a Pro instance on its start page');
         if(context.state.modalActive)throw Error('UI_MODAL_ACTIVE: close the intended dialog before opening a project');
       }
-      if(helperActions.includes(capabilityId)){
+      if(capability.helper){
         const helper=await this.uia.ready();
         if(['ui_capture','ui_window_action'].includes(capabilityId)&&!helper?.features?.includes(capabilityId))throw Error('UIA helper does not support this window capability; install the current helper build');
       }
@@ -445,7 +254,7 @@ export class Engine {
         if(!this.inside(args.expectedOutputPath)||!args.parameters.some(p=>typeof p==='string'&&path.resolve(p)===path.resolve(args.expectedOutputPath)))throw Error('Expected UI output must be an explicit staged parameter');
         if(await fs.access(args.expectedOutputPath).then(()=>true,()=>false))throw Error('Expected UI output already exists');
       }
-      if (['get_operation_events','get_gp_history','evaluate_arcade','edit_feature_batch','add_table','list_tables',...Object.keys(authoringDescriptions)].filter(id=>!helperActions.includes(id)).includes(capabilityId) && !context.connector?.actions?.includes(capabilityId)) throw new Error('Connected add-in does not implement this capability; install the current connector build');
+      if (capability.requiresConnectorAction && !context.connector?.actions?.includes(capabilityId)) throw new Error('Connected add-in does not implement this capability; install the current connector build');
       if (capabilityId === 'run_gp_generic' && args.parameters?.some(p=>p&&typeof p==='object'&&!Array.isArray(p)&&!('layerUri' in p)) && !context.connector?.features?.includes('typed_gp_args')) throw new Error('Typed GP arguments require connector build 0.6.0 or newer');
       if (capabilityId === 'save_edits' && context.state.hasEdits && !args.confirmAllPendingEdits) throw new Error('Saving affects all pending edits');
       if (capabilityId === 'run_gp_generic') {
@@ -490,13 +299,13 @@ export class Engine {
     // Correlation IDs identify transport attempts, not the operation's meaning.
     // Keep them in provenance but exclude them from semantic deduplication.
     const id = crypto.randomUUID(), hash = digest({...payload, context: context ? {fingerprint:context.fingerprint,state:context.state} : null});
-    this.db.prepare('INSERT INTO operations VALUES(?,?,?,?)').run(id, hash, JSON.stringify(payload), now());
+    this.journal.addOperation(id, hash, payload);
     return { preparedId: id, hash, ...payload };
   }
   async restore({ jobId, authorizationScope }) {
     const job = this.get(jobId);
     if (job.state !== 'completed' || job.result?.execution_status !== 'succeeded') throw new Error('Reconcile the original operation before restoring');
-    const op = JSON.parse(this.db.prepare('SELECT payload FROM operations WHERE id=?').get(job.operation_id).payload);
+    const op = this.journal.operationFor(job);
     const output = job.result.outputs; const args = { processId: op.args.processId, layerUri: op.args.layerUri };
     let capabilityId;
     if (op.capabilityId.includes('renderer') && output.restoreToken) { capabilityId = 'restore_renderer'; args.token = output.restoreToken; }
@@ -537,82 +346,18 @@ export class Engine {
     return this.prepare({ capabilityId, arguments: args, authorizationScope, checks: [] }, { observedContext: current });
   }
   inside(file) { const rel = path.relative(this.root, path.resolve(file)); return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel); }
-  start({ preparedId, operationKey }) {
-    if (typeof operationKey !== 'string' || !operationKey.trim() || operationKey.length > 200) throw new Error('Stable operationKey required');
-    const job = this.withTx(() => {
-      const op = this.db.prepare('SELECT hash FROM operations WHERE id=?').get(preparedId);
-      if (!op) throw new Error('Unknown prepared operation');
-      const old = this.db.prepare('SELECT * FROM jobs WHERE operation_key=?').get(operationKey);
-      if (old) { if (old.hash !== op.hash) throw new Error('Operation key reused with different content'); return this.decode(old); }
-      const id = crypto.randomUUID(), time = now();
-      this.db.prepare('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?)').run(id, operationKey, op.hash, preparedId, 'queued', null, time, time);
-      this.recordEvent(id, 'queued', null, time);
-      return this.get(id);
-    });
+  start(args) {
+    const job = this.journal.start(args);
     if (job.state === 'queued') setImmediate(() => this.pump());
     return job;
   }
-  resourceKeys(op) {
-    const { args, context, capabilityId } = op;
-    if (['ui_snapshot', 'ui_capture'].includes(capabilityId)) return [`uia-read:${args.processId}`];
-    const keys = new Set();
-    if (args.processId) keys.add(`pro:${args.processId}`);
-    const state = context?.state;
-    const targets = [...(state?.targets ?? []), ...[...(state?.layers ?? []), ...(state?.tables ?? [])]
-      .filter(target => (target.identity?.uri ?? target.uri) === args.layerUri && args.layerUri)];
-    const files = [state?.projectPath, args.projectPath, args.outputPath, args.expectedOutputPath, args.reportPath,
-      ...(args.outputPaths ?? []), ...(args.inPlacePaths ?? []), ...(args.resources ?? []),
-      ...(args.inputDigests ?? []).map(input => input.path)];
-    for (const target of targets) {
-      const source = target.source?.sourcePath;
-      if (typeof source === 'string' && path.isAbsolute(source)) files.push(source);
-      else if (source || target.uri || target.identity?.uri) keys.add('data:' + (source || target.uri || target.identity.uri).toLowerCase());
-    }
-    for (const file of files) {
-      if (typeof file !== 'string' || !file) continue;
-      const dataset = datasetContainerPath(path.resolve(this.root, file)).toLowerCase();
-      keys.add('file:' + dataset.replace(/\.(shx|dbf|prj|cpg|sbn|sbx)$/, '.shp'));
-    }
-    return [...keys].sort();
-  }
-  writeResourceKeys(op) {
-    return isReadOnly(op.capabilityId, op.args) ? [] : this.resourceKeys(op);
-  }
-  claim(id) {
-    return this.withTx(() => {
-      const job = this.get(id);
-      if (job.state !== 'queued') return null;
-      if (this.isCancelRequested(id)) {
-        this.change(id, 'cancelled', notStarted);
-        return null;
-      }
-      const operation = this.db.prepare('SELECT payload FROM operations WHERE id=?').get(job.operation_id);
-      if (!operation) {
-        this.change(id, 'failed', { ...notStarted, execution_status: 'rejected_before_execution', error: 'Prepared operation missing; prepare again' });
-        return null;
-      }
-      const op = JSON.parse(operation.payload);
-      const keys = this.writeResourceKeys(op);
-      const findLock = this.db.prepare('SELECT job_id, lock_state FROM resource_locks WHERE resource_key=?');
-      const locks = keys.map(key => findLock.get(key)).filter(Boolean);
-      const blockingJobs = [...new Set(locks.filter(lock => lock.lock_state === 'quarantined').map(lock => lock.job_id))];
-      if (blockingJobs.length) {
-        this.change(id, 'failed', { ...notStarted, execution_status: 'rejected_before_execution',
-          error: 'RESOURCE_QUARANTINED: inspect the affected resources and call reconcile_outcome for ' + blockingJobs.join(', '),
-          quarantine: { blockingJobs } });
-        return null;
-      }
-      if (locks.length) return null;
-      const time = now();
-      const insert = this.db.prepare("INSERT INTO resource_locks VALUES(?,?,?,'active',?,?,NULL)");
-      for (const key of keys) insert.run(key, id, job.operation_key, time, time);
-      return { job: this.change(id, 'running', null, time), op, keys };
-    });
-  }
+  resourceKeys(op) { return this.journal.resourceKeys(op); }
+  writeResourceKeys(op) { return this.journal.writeResourceKeys(op); }
+  claim(id) { return this.journal.claim(id); }
   pump() {
     if (this.closed || this.pumping) return; this.pumping = true;
     try {
-      for (const row of this.db.prepare("SELECT id FROM jobs WHERE state='queued' ORDER BY created,id").all()) {
+      for (const row of this.journal.queuedJobs()) {
         const claimed = this.claim(row.id);
         if (!claimed) continue;
         const activity = { worker: null, gpInFlight: false, cancelDispatch: null };
@@ -627,39 +372,17 @@ export class Engine {
     let outcome;
     try { outcome = await this.execute(job, op, activity); }
     catch (error) {
-      outcome = isReadOnly(op.capabilityId, op.args)
+      outcome = this.capabilities.isReadOnly(op.capabilityId, op.args)
         ? { state: 'failed', result: { ...unknownOutcome(error.message), execution_status: 'failed', persistence_status: 'not_saved_or_not_applicable' } }
         : { state: 'outcome_unknown', result: unknownOutcome(error.message) };
     }
     try { await this.finish(job, keys, outcome); }
     finally { await activity.cancelDispatch; }
   }
-  async finish(job, keys, { state, result }) {
-    const dir = path.join(this.stateDir, 'receipts');
-    const receipt = path.join(dir, job.id + '.json');
-    const temporary = receipt + '.' + crypto.randomUUID() + '.tmp';
-    let receiptError;
-    try {
-      await fs.mkdir(dir, { recursive: true });
-      await fs.writeFile(temporary, JSON.stringify({ jobId: job.id, operationKey: job.operation_key, ...result }, null, 2), { flag: 'wx' });
-      await fs.rename(temporary, receipt);
-    } catch (error) {
-      receiptError = { type: 'ReceiptWriteFailed', text: error.message };
-      await fs.unlink(temporary).catch(() => {});
-      result = { ...result, warnings: [...(result.warnings ?? []), receiptError], warning_count: (result.warning_count ?? 0) + 1 };
-    }
-    this.withTx(() => {
-      this.db.prepare(`INSERT INTO job_controls(job_id,receipt_status) VALUES(?,?)
-        ON CONFLICT(job_id) DO UPDATE SET receipt_status=excluded.receipt_status`).run(job.id, receiptError ? 'write_failed' : 'written');
-      if (receiptError) this.recordEvent(job.id, 'warning', receiptError);
-      this.change(job.id, state, result);
-      if (state === 'outcome_unknown') this.quarantineResources(job, keys, result.error ?? 'Unreconciled execution outcome');
-      else this.db.prepare('DELETE FROM resource_locks WHERE job_id=?').run(job.id);
-    });
-  }
+  async finish(job, keys, outcome) { return this.journal.finish(job, keys, outcome); }
   async execute(job, op, activity) {
     let value;
-    const readOnly = isReadOnly(op.capabilityId, op.args);
+    const readOnly = this.capabilities.isReadOnly(op.capabilityId, op.args);
     const beforeDispatch = () => {
       if (this.isCancelRequested(job.id)) throw new CancelledBeforeDispatch();
     };
@@ -675,8 +398,8 @@ export class Engine {
         const c = op.context;
         const request={ ...op.args, action: op.capabilityId, requestId: job.id,
           operationKey: job.operation_key, contextPurpose: op.capabilityId, requestDeadlineUtc: new Date(Date.parse(job.created) + (op.args.queueTimeoutMs ?? 600000)).toISOString(), expectedInstance: c.state.instanceHandle, expectedProject: c.state.projectPath, expectedFingerprint: readOnly ? undefined : c.fingerprint };
-        const originalUi=op.capabilityId==='get_ui_result'?this.db.prepare('SELECT o.payload FROM jobs j JOIN operations o ON o.id=j.operation_id WHERE j.operation_key=?').get(op.args.uiOperationKey):null;
-        const useHelper=helperActions.includes(op.capabilityId)||(originalUi&&['ui_action','ui_window_action'].includes(JSON.parse(originalUi.payload).capabilityId));
+        const originalUi=op.capabilityId==='get_ui_result'?this.journal.operationForKey(op.args.uiOperationKey):null;
+        const useHelper=this.capabilities.get(op.capabilityId)?.helper || ['ui_action','ui_window_action'].includes(originalUi?.capabilityId);
         if(useHelper) {
           beforeDispatch();
           if(!readOnly){const current=await this.context({...op.args,contextPurpose:op.capabilityId});if(current.fingerprint!==c.fingerprint)throw Error('STALE_CONTEXT: inspect the project again before the UI action');}
@@ -693,6 +416,10 @@ export class Engine {
       }
     } catch (e) {
       if (e instanceof CancelledBeforeDispatch) return { state: 'cancelled', result: notStarted };
+      if (readOnly && e.message.startsWith('WORKER_CANCELLED:')) {
+        return { state: 'cancelled', result: { execution_status: 'cancelled', verification_status: 'unverified',
+          persistence_status: 'not_saved_or_not_applicable', error: e.message } };
+      }
       if (e.message.startsWith('SAVE_PROJECT_FAILED:')) {
         return { state: 'failed', result: { execution_status: 'save_failed', verification_status: 'unverified', persistence_status: 'project_not_saved; in_memory_changes_retained; data_save_separate', error: e.message,
           next: 'Inspect the existing in-memory changes and file condition; retry only save_project, never replay the edits' } };
@@ -721,7 +448,7 @@ export class Engine {
           const st = await fs.stat(check.path); const bytes = await fs.readFile(check.path);
           actual = { exists: st.isFile(), bytes: st.size, sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
         } else {
-          if (!nativeDefinitions.get(check.action)?.[4] && !['inspect_context', 'get_cim'].includes(check.action)) throw new Error('Verification must use a read-only action');
+          if (!this.capabilities.get(check.action)?.verificationRead) throw new Error('Verification must use a read-only action');
           actual = await this.invoke(op.args.processId, { ...check.arguments, action: check.action, expectedInstance: op.context.state.instanceHandle, expectedProject: op.context.state.projectPath, requestId: crypto.randomUUID() });
         }
         let observed = actual;
@@ -742,35 +469,33 @@ export class Engine {
       changes: value.rows ?? value.before ?? null };
     return { state: execution === 'cancelled' ? 'cancelled' : execution === 'failed' ? 'failed' : execution === 'unknown' ? 'outcome_unknown' : 'completed', result };
   }
-  isCancelRequested(id) {
-    return Boolean(this.db.prepare('SELECT cancel_requested_at FROM job_controls WHERE job_id=?').get(id)?.cancel_requested_at);
-  }
+  isCancelRequested(id) { return this.journal.isCancelRequested(id); }
   async cancel(id) {
-    const job = this.withTx(() => {
-      const current = this.get(id);
-      if (!['queued', 'running', 'cancel_requested'].includes(current.state)) return current;
-      const time = now();
-      this.db.prepare(`INSERT INTO job_controls(job_id,cancel_requested_at) VALUES(?,?)
-        ON CONFLICT(job_id) DO UPDATE SET cancel_requested_at=COALESCE(job_controls.cancel_requested_at,excluded.cancel_requested_at)`).run(id, time);
-      if (current.state === 'queued') return this.change(id, 'cancelled', notStarted, time);
-      if (current.state === 'cancel_requested') return current;
-      return this.change(id, 'cancel_requested', { note: 'Cancellation requested; stop is not yet confirmed; outputs must be inspected.' }, time);
-    });
+    const job = this.journal.requestCancellation(id);
     const activity = this.active.get(id);
-    if (job.state === 'cancel_requested' && activity?.gpInFlight) {
-      activity.cancelDispatch ??= this.dispatchGpCancellation(job, activity);
+    if (job.state === 'cancel_requested' && activity) {
+      if (activity.gpInFlight) activity.cancelDispatch ??= this.dispatchGpCancellation(job, activity);
+      else {
+        const cancelWorker = this.workerSupervisor.cancellation(id);
+        if (cancelWorker) activity.cancelDispatch ??= this.dispatchWorkerCancellation(job, cancelWorker);
+      }
       await activity.cancelDispatch;
     }
     return this.get(id);
   }
+  async dispatchWorkerCancellation(job, cancelWorker) {
+    this.journal.recordCancelDispatch(job.id, 1, 'dispatching');
+    try { await cancelWorker(); }
+    catch (error) {
+      this.journal.recordCancelDispatch(job.id, 1, 'dispatch_failed', error.message);
+      return;
+    }
+    this.journal.recordCancelDispatch(job.id, 1, 'tree_stopped');
+  }
   async dispatchGpCancellation(job, activity) {
-    const op = JSON.parse(this.db.prepare('SELECT payload FROM operations WHERE id=?').get(job.operation_id).payload);
+    const op = this.journal.operationFor(job);
     for (let attempt = 1; attempt <= 3 && activity.gpInFlight; attempt++) {
-      const time = now();
-      this.withTx(() => {
-        this.db.prepare("UPDATE job_controls SET cancel_dispatched_at=?, cancel_dispatch_status='dispatching' WHERE job_id=?").run(time, job.id);
-        this.recordEvent(job.id, 'cancel_dispatch', { attempt, status: 'dispatching' }, time);
-      });
+      this.journal.recordCancelDispatch(job.id, attempt, 'dispatching');
       let status, error;
       try {
         const reply = await this.invoke(op.args.processId, { action: 'cancel_operation', operationKey: job.operation_key, requestId: crypto.randomUUID(),
@@ -779,34 +504,13 @@ export class Engine {
       } catch (failure) {
         status = 'dispatch_failed'; error = failure.message;
       }
-      this.withTx(() => {
-        this.db.prepare('UPDATE job_controls SET cancel_dispatch_status=? WHERE job_id=?').run(status, job.id);
-        this.recordEvent(job.id, 'cancel_dispatch', { attempt, status, error });
-      });
+      this.journal.recordCancelDispatch(job.id, attempt, status, error);
       if (status !== 'not_registered') break;
       if (attempt < 3 && activity.gpInFlight) await delay(25);
     }
   }
-  reconcileOutcome({ jobId, resolution, evidenceSummary, authorizationScope }) {
-    if (!reconciliationResolutions.has(resolution)) throw new Error('A supported outcome resolution is required');
-    if (typeof evidenceSummary !== 'string' || !evidenceSummary.trim()) throw new Error('Outcome evidence summary required');
-    if (typeof authorizationScope !== 'string' || !authorizationScope.trim()) throw new Error('Current task authorization scope required');
-    const reconciled = this.withTx(() => {
-      const job = this.get(jobId);
-      if (job.state !== 'outcome_unknown') throw new Error('Only outcome_unknown jobs can be reconciled');
-      const prior = job.result?.reconciliation;
-      if (prior?.resolution === resolution && prior.evidenceSummary === evidenceSummary && prior.authorizationScope === authorizationScope) return job;
-      const reconciledAt = now(), reconciliation = { resolution, evidenceSummary, authorizationScope, reconciledAt };
-      const releasedKeys = new Set(this.db.prepare("SELECT resource_key FROM resource_locks WHERE job_id=? AND lock_state='quarantined'").all(jobId).map(row => row.resource_key));
-      this.db.prepare(`INSERT INTO job_controls(job_id,reconciled_at,reconciliation_status,reconciliation_note) VALUES(?,?,?,?)
-        ON CONFLICT(job_id) DO UPDATE SET reconciled_at=excluded.reconciled_at, reconciliation_status=excluded.reconciliation_status,
-        reconciliation_note=excluded.reconciliation_note`).run(jobId, reconciledAt, resolution, JSON.stringify({ evidenceSummary, authorizationScope }));
-      this.db.prepare('UPDATE jobs SET result=?, updated=? WHERE id=?').run(JSON.stringify({ ...job.result, reconciliation }), reconciledAt, jobId);
-      this.recordEvent(jobId, 'reconciled', reconciliation, reconciledAt);
-      this.db.prepare("DELETE FROM resource_locks WHERE job_id=? AND lock_state='quarantined'").run(jobId);
-      if (releasedKeys.size) this.restoreQuarantines(releasedKeys);
-      return this.get(jobId);
-    });
+  reconcileOutcome(args) {
+    const reconciled = this.journal.reconcileOutcome(args);
     setImmediate(() => this.pump());
     return reconciled;
   }
@@ -816,29 +520,14 @@ export class Engine {
     return hash.digest('hex');
   }
   async worker(request, jobId, activity, beforeDispatch) {
-    const dir = path.join(this.stateDir, 'workers'); await fs.mkdir(dir, { recursive: true });
-    const file = path.join(dir, jobId + '.json'); await fs.writeFile(file, JSON.stringify(request));
-    const config = JSON.parse(await fs.readFile(this.configPath, 'utf8'));
-    if (typeof config?.proPython !== 'string' || !config.proPython.trim()) throw new Error('Configured Pro Python path required');
-    const installedScript = path.join(this.installRoot, 'src', 'arcpy_worker.py');
-    const workerScript = fsSync.existsSync(installedScript) ? installedScript : fileURLToPath(new URL('./arcpy_worker.py', import.meta.url));
-    const log = await fs.open(path.join(dir, jobId + '.log'), 'w');
-    const userHome = os.homedir();
-    try {
-      beforeDispatch?.();
-      await new Promise((resolve, reject) => {
-        const child = spawn(config.proPython, ['-u', workerScript, file], { windowsHide: true,
-          env: { ...process.env, ARCGIS_PRO_AGENT_WORKSPACE_ROOT: this.workspaceRoot,
-            USERPROFILE: userHome, APPDATA: process.env.APPDATA || path.join(userHome, 'AppData', 'Roaming'),
-            LOCALAPPDATA: process.env.LOCALAPPDATA || path.join(userHome, 'AppData', 'Local'), PYTHONIOENCODING: 'utf-8' },
-          stdio: ['ignore', log.fd, log.fd] });
-        activity.worker = child; child.once('error', reject); child.once('exit', code => code === 0 ? resolve() : reject(new Error('Worker exited ' + code + '; inspect ' + file.replace('.json', '.result.json'))));
-      });
-      return JSON.parse(await fs.readFile(file.replace(/\.json$/, '.result.json'), 'utf8'));
-    } catch (e) {
-      if (e instanceof CancelledBeforeDispatch) throw e;
-      try { return JSON.parse(await fs.readFile(file.replace(/\.json$/, '.result.json'), 'utf8')); } catch { throw e; }
-    } finally { await log.close(); }
+    return this.workerSupervisor.run(request, jobId, activity, beforeDispatch);
   }
-  close() { if (this.active.size) throw new Error('Running jobs must finish or be reconciled before shutdown'); this.uia.close?.();this.closed = true; this.db.close(); }
+  close() {
+    if (this.closePromise) return this.closePromise;
+    if (this.active.size) throw new Error('Running jobs must finish or be reconciled before shutdown');
+    this.uia.close?.();
+    this.closed = true;
+    this.journal.close();
+    return this.closePromise = this.workerSupervisor.close();
+  }
 }

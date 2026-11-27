@@ -58,7 +58,7 @@ def validate_gp_request(root, request):
     return tool, outputs
 
 
-def run_gp(arcpy, root, request):
+def run_gp(arcpy, root, request, *, scratch_workspace=None):
     from contextlib import ExitStack
     from gp_values import materialize_parameter, extract_param_paths
     from tool_workflows import checked_environment
@@ -106,8 +106,11 @@ def run_gp(arcpy, root, request):
     execute = getattr(arcpy, tool, None)
     if execute is None:
         execute = getattr(arcpy.gp, tool)
-    workspace = root / 'workspace'
-    workspace.mkdir(exist_ok=True)
+    if scratch_workspace is None:
+        workspace = scratch_workspace = root / 'workspace'
+        workspace.mkdir(exist_ok=True)
+    else:
+        workspace = scratch_workspace.parent
     # Select once before execution. Tool exceptions are never replayed through
     # another ArcPy spelling or call path.
     staged_models = []
@@ -121,7 +124,7 @@ def run_gp(arcpy, root, request):
                     values[index] = str(staged)
                     staged_models.append({'parameter': parameter.name, 'source': value,
                                           'compatibility': 'temporary ASCII model copy; original unchanged'})
-        with arcpy.EnvManager(workspace=str(workspace), scratchWorkspace=str(workspace), overwriteOutput=False, **environment):
+        with arcpy.EnvManager(workspace=str(workspace), scratchWorkspace=str(scratch_workspace), overwriteOutput=False, **environment):
             result = execute(*values)
     for output in outputs:
         if not exists(output):

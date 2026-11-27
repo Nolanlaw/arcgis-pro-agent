@@ -1,7 +1,7 @@
 import net from 'node:net';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { Engine } from './engine.mjs';
+import { Engine, supportedProtocols } from './engine.mjs';
 import { resolveRuntimePaths, ROOT } from './client.mjs';
 
 const paths = resolveRuntimePaths(ROOT);
@@ -21,7 +21,7 @@ const server = net.createServer(socket => {
     try {
       request = JSON.parse(buffer.slice(0, end)); const a = request.args ?? {}; let result;
       switch (request.action) {
-        case 'status': result = { pid: process.pid, activeJobs: [...engine.active.keys()], queued: engine.db.prepare("SELECT count(*) n FROM jobs WHERE state='queued'").get().n, protocol: 'arcgis-pro-agent/v1',
+        case 'status': result = { pid: process.pid, activeJobs: [...engine.active.keys()], queued: engine.queuedCount(), protocol: supportedProtocols[0], supportedProtocols,
           stateDir: paths.stateDir, installRoot: paths.installRoot, workspaceRoot: paths.workspaceRoot }; break;
         case 'discover_instances': result = await engine.discover(); break;
         case 'inspect_context': result = await engine.context(a); break;
@@ -34,10 +34,10 @@ const server = net.createServer(socket => {
         case 'get_job_progress': result = await engine.progress(a.jobId,a.afterSequence,a.limit); break;
         case 'cancel_job': result = await engine.cancel(a.jobId); break;
         case 'reconcile_outcome': result = engine.reconcileOutcome(a); break;
-        case 'lookup_operation': result = engine.decode(engine.db.prepare('SELECT * FROM jobs WHERE operation_key=?').get(a.operationKey)); break;
+        case 'lookup_operation': result = engine.lookupOperation(a.operationKey); break;
         case 'shutdown':
-          if (engine.active.size || engine.db.prepare("SELECT count(*) n FROM jobs WHERE state='queued'").get().n) throw new Error('Jobs remain active/queued; wait or cancel before shutdown');
-          result = { stopped: true }; server.close(); engine.close();
+          if (engine.active.size || engine.queuedCount()) throw new Error('Jobs remain active/queued; wait or cancel before shutdown');
+          server.close(); await engine.close(); result = { stopped: true };
           break;
         default: throw new Error('Unknown companion action');
       }
