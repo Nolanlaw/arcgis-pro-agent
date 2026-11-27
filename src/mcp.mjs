@@ -132,13 +132,18 @@ export function createArcgisMcpServer({ paths = resolveRuntimePaths(), startComp
   return server;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const paths = resolveRuntimePaths();
-  const telemetry = new TraceRecorder(paths.stateDir);
-  const server = createArcgisMcpServer({ paths, telemetry });
+export function startArcgisMcpStdio(options = {}) {
+  const paths = options.paths ?? resolveRuntimePaths();
+  const telemetry = options.telemetry ?? new TraceRecorder(paths.stateDir);
+  const server = createArcgisMcpServer({ ...options, paths, telemetry });
   const transport = serveStdio(() => server, { onerror: e => console.error(e.message) });
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => transport.close().finally(() => {
     telemetry.close();
     process.exit(0);
   }));
+  return { server, transport, telemetry };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  startArcgisMcpStdio();
 }

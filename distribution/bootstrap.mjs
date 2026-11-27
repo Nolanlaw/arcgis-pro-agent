@@ -7,7 +7,8 @@ import {ROOT,configure} from './manager.mjs';
 try {
   await configure(ROOT);
   process.env.PYTHONPATH=path.join(ROOT,'python_libs');
-  await import(pathToFileURL(path.join(ROOT,'src/mcp.mjs')));
+  const mod = await import(pathToFileURL(path.join(ROOT,'src/mcp.mjs')));
+  if (typeof mod.startArcgisMcpStdio === 'function') mod.startArcgisMcpStdio();
 } catch(error) {
   console.error('ArcGIS Pro Agent: '+error.message+'; run 安装.cmd or 诊断.cmd');
   process.exitCode=1;

@@ -32,7 +32,7 @@ async function windowsInfo(root) {
   return JSON.parse(result.stdout.replace(/^\uFEFF/,''));
 }
 async function inspectPro(root,proRoot,python) {
-  const result=await exec(python,['-u',path.join(root,'app/probe-python.py'),root],{windowsHide:true,encoding:'utf8',timeout:60000,maxBuffer:1024*1024,env:{...process.env,PYTHONIOENCODING:'utf-8'}});
+  const result=await exec(python,['-u',path.join(root,'app/probe-python.py'),root],{windowsHide:true,encoding:'utf8',timeout:180000,maxBuffer:1024*1024,env:{...process.env,PYTHONIOENCODING:'utf-8'}});
   const probe=JSON.parse(result.stdout.trim());
   if(!probe.installDir||!samePath(probe.installDir,proRoot))throw Error('ARCPY_INSTALLATION_MISMATCH: the selected Python belongs to a different Pro installation');
   return probe;
@@ -78,6 +78,7 @@ export async function verifyIntegrity(root) {
       required.push('runtime/uia/'+filename);
     }
   }
+  if(major>=2)required.push('src/warm_arcpy_worker.py','src/camel_runner.py','src/core/worker_process.py','src/http_gateway.mjs');
   if(!Array.isArray(manifest.files)||required.some(p=>!manifest.files.some(f=>f.path===p)))throw Error('PACKAGE_MANIFEST_INCOMPLETE');
   for(const file of manifest.files){
     const full=path.resolve(root,file.path);

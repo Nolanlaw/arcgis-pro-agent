@@ -12,3 +12,4 @@ config.local.json
 **/obj/
 
 src/core/.wave3-camel-*/
+recipes/.wave*/

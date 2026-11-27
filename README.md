@@ -103,42 +103,39 @@ flowchart TB
 
 ---
 
-## Quickstart (7 Hosts)
+## Quickstart (One-Command Source Install or Offline ZIP)
 
-### Prerequisites
-- **OS:** Windows x64
-- **GIS:** Licensed ArcGIS Pro 3.7 (`E:/ArcGIS/Pro37` or standard install path, including `arcgispro-py3`)
-- **Runtime:** Node.js `>= 24`
-- **Optional (rebuilding C# Add-in / UIA):** `.NET 10 SDK` (and `.NET 8 SDK` for dual-target UIA)
+### Option A — Clone & Let Your Agent Install Automatically (Recommended for Developers)
+After cloning on Windows x64 with licensed ArcGIS Pro 3.7 and Node.js `>= 24`, run **one command** (or ask your AI agent to run it):
 
-### 1. Install dependencies & configure local paths
 ```powershell
 npm ci
-```
-Create a local untracked `config.local.json` in the repo root (never commit):
-```json
-{
-  "node": "C:/Program Files/nodejs/node.exe",
-  "proPython": "C:/Program Files/ArcGIS/Pro/bin/Python/envs/arcgispro-py3/python.exe"
-}
+node scripts/install-from-source.mjs --host codex
 ```
 
-### 2. Generate ready-to-paste MCP config for any of 7 hosts
-```powershell
-# Preview config for one host (codex | claude-code | claude-desktop | cursor | antigravity | vscode-copilot | windsurf)
-node scripts/setup-hosts.mjs --host codex --dry-run `
-  --state-dir "D:/ArcGIS-Agent/state" `
-  --workspace-root "D:/GIS-Projects/demo"
+Supported `--host` values: `all` | `antigravity` | `claude-code` | `claude-desktop` | `codex` | `cursor` | `vscode-copilot` | `windsurf`.
 
-# Or print all 7 host snippets at once
-node scripts/setup-hosts.mjs --dry-run
-```
+What `install-from-source.mjs` automates end-to-end (use `--dry-run` first to preview):
+1. Auto-detects ArcGIS Pro 3.7 and verifies active ArcPy license; writes `config.local.json`;
+2. Locates `.NET 10 SDK` (or installs a **user-local portable SDK** to `%LOCALAPPDATA%\dotnet-sdk-local` with zero admin rights or system pollution);
+3. Compiles and verifies `LocalProConnector.esriAddinX` (`v2.0.0`, 0 warnings/0 errors), backs up any existing Add-in, and installs it for ArcGIS Pro 3.7;
+4. Compiles and probes the isolated UIA/WGC helper (`runtime/uia/ArcGISAgentUIA.dll --probe`);
+5. Generates ready-to-merge MCP config snippets under `state/host-configs/`.
+
+### Option B — Full Offline Release ZIP (Zero Node / Zero .NET SDK Required)
+For authorized private-repo collaborators who want everything bundled (including private Node 24 LTS runtime, prebuilt `v2.0.0` Add-in, UIA helper, and `LoopStructural 1.9.0` 3D geology `python_libs`):
+1. Download the private Release archive `ArcGIS-Pro-Agent-2.0.0-preview-win-x64.zip` and extract to a writable directory;
+2. Save and close ArcGIS Pro, then double-click **`安装.cmd`**;
+3. Reopen ArcGIS Pro and run **`诊断.cmd`** (`CONNECTED` confirms the live `v2.0.0` bridge).
 
 <details>
-<summary>Optional: Rebuild the C# Pro Add-in (.esriAddinX) or run the Managed Streamable HTTP Gateway</summary>
+<summary>Advanced: Standalone Host Config Generator, Add-in Build, or Managed HTTP Gateway</summary>
 
 ```powershell
-# Build & verify Pro 3.7 Add-in ZIP (Config.daml + Install/ProConnector.dll only, 0 PDBs, 0 Esri DLLs)
+# Preview MCP config snippets for all 7 hosts without installing
+node scripts/setup-hosts.mjs --dry-run
+
+# Build & verify Pro 3.7 Add-in ZIP only (Config.daml + Install/ProConnector.dll, 0 PDBs, 0 Esri DLLs)
 node scripts/build-addin.mjs --pro-root "C:/Program Files/ArcGIS/Pro" --output "work/addin-build/LocalProConnector.esriAddinX"
 
 # Optional managed Streamable HTTP gateway (127.0.0.1 loopback by default, Bearer auth + Host/Origin checks)

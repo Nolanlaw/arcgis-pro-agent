@@ -15,7 +15,11 @@ const execute = promisify(execFile);
 const warmModes = new Set(policy.modes);
 const standardGpAliases = new Set(policy.standardGpAliases);
 const externalToolOrModel = new RegExp(policy.externalToolOrModel, 'i');
-const launcher = fileURLToPath(new URL('./worker_process.py', import.meta.url));
+const launcherCandidates = [
+  fileURLToPath(new URL('./worker_process.py', import.meta.url)),
+  fileURLToPath(new URL('./core/worker_process.py', import.meta.url)),
+];
+const launcher = launcherCandidates.find(p => existsSync(p)) ?? launcherCandidates[0];
 const shutdownTimeoutMs = 1500;
 
 export function warmEligible(request) {

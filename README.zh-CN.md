@@ -103,42 +103,39 @@ flowchart TB
 
 ---
 
-## 快速上手（7 大宿主一键适配）
+## 快速上手（一条命令自动装机 / 完整离线包）
 
-### 环境要求
-- **系统**：Windows x64
-- **GIS**：已授权的 ArcGIS Pro 3.7（含 `arcgispro-py3`）
-- **运行时**：Node.js `>= 24`
-- **可选（重编 C# Add-in / UIA）**：`.NET 10 SDK`（双目标 UIA 需另备 `.NET 8 SDK`）
+### 方式 A — 克隆源码让 Agent 一条命令全自动装完（推荐开发者）
+在 Windows x64 + 已授权 ArcGIS Pro 3.7 + Node.js `>= 24` 环境下，执行以下**一条命令**（或直接让你的 Agent 按此运行）：
 
-### 1. 安装依赖并配置本机路径
 ```powershell
 npm ci
-```
-在仓库根目录创建未跟踪的本机 `config.local.json`（请勿提交）：
-```json
-{
-  "node": "C:/Program Files/nodejs/node.exe",
-  "proPython": "C:/Program Files/ArcGIS/Pro/bin/Python/envs/arcgispro-py3/python.exe"
-}
+node scripts/install-from-source.mjs --host codex
 ```
 
-### 2. 一键生成 7 大主流宿主 MCP 配置片段
-```powershell
-# 生成指定宿主配置（codex | claude-code | claude-desktop | cursor | antigravity | vscode-copilot | windsurf）
-node scripts/setup-hosts.mjs --host codex --dry-run `
-  --state-dir "D:/ArcGIS-Agent/state" `
-  --workspace-root "D:/GIS-Projects/demo"
+`--host` 支持：`all` | `antigravity` | `claude-code` | `claude-desktop` | `codex` | `cursor` | `vscode-copilot` | `windsurf`。
 
-# 或一次预览全部 7 种宿主配置片段
-node scripts/setup-hosts.mjs --dry-run
-```
+`install-from-source.mjs` 全自动完成以下 5 步（可先加 `--dry-run` 预览）：
+1. 自动探测 ArcGIS Pro 3.7 与有效 ArcPy 许可，自动生成 `config.local.json`；
+2. 自动查找 `.NET 10 SDK`（若本机未装，自动用微软官方脚本**免管理员便携安装**至 `%LOCALAPPDATA%\dotnet-sdk-local`，零系统污染）；
+3. 自动编译并校验 `LocalProConnector.esriAddinX`（`v2.0.0`，0 警告 0 错误），自动备份旧插件并安装至 Pro 3.7 插件目录；
+4. 自动编译独立 UIA/WGC 兜底客户端并完成 `ArcGISAgentUIA.dll --probe` 探针验证；
+5. 自动在 `state/host-configs/` 生成可直接合并的 7 大宿主 MCP 配置片段。
+
+### 方式 B — 下载私有 Release 完整离线包（免装 Node / 免装 .NET SDK，含 3D 地质库）
+适合获授权的内部协作者，开箱即得全量体验（内置私有 Node 24 LTS、预编译 `v2.0.0` Add-in、UIA 客户端及 `LoopStructural 1.9.0` 三维地质 `python_libs`）：
+1. 从私有 Releases 下载 `ArcGIS-Pro-Agent-2.0.0-preview-win-x64.zip`，解压到可写目录；
+2. 保存并关闭 ArcGIS Pro，双击 **`安装.cmd`**；
+3. 重新打开 ArcGIS Pro 并双击 **`诊断.cmd`**（出现 `CONNECTED` 即表明 `v2.0.0` 实时桥接就绪）。
 
 <details>
-<summary>进阶：自行编译打包 C# Pro Add-in（.esriAddinX）或启动企业受管 HTTP 网关</summary>
+<summary>进阶：仅生成宿主配置、单独编译插件或启动企业受管 HTTP 网关</summary>
 
 ```powershell
-# 编译并校验 Pro 3.7 插件 ZIP（仅含 Config.daml 与 Install/ProConnector.dll，零 PDB/零 Esri DLL）
+# 仅预览全部 7 种宿主 MCP 配置片段（不改动磁盘）
+node scripts/setup-hosts.mjs --dry-run
+
+# 仅编译并校验 Pro 3.7 插件 ZIP（仅含 Config.daml 与 Install/ProConnector.dll，零 PDB/零 Esri DLL）
 node scripts/build-addin.mjs --pro-root "C:/Program Files/ArcGIS/Pro" --output "work/addin-build/LocalProConnector.esriAddinX"
 
 # 可选：启动受管 Streamable HTTP 网关（默认仅监听 127.0.0.1，强校验 Bearer / Host / Origin）

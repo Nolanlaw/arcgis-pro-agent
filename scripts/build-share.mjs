@@ -53,7 +53,8 @@ for(const relative of ['config.local.json','state','workspace']){
   if(await fs.access(path.join(output,relative)).then(()=>true).catch(()=>false))throw Error('Build staging was used at runtime; preserve it and choose a fresh build stage');
 }
 for(const filename of ['manager.mjs','bootstrap.mjs','windows.ps1','probe-python.py','demo-template.py','demo-geology.py','README.md','THIRD_PARTY_NOTICES.md']){
-  await copy('distribution/'+filename,filename.endsWith('.md')?filename:'app/'+filename);
+  const dest = filename === 'README.md' ? 'DISTRIBUTION_MANUAL.md' : (filename.endsWith('.md') ? filename : 'app/'+filename);
+  await copy('distribution/'+filename, dest);
 }
 await put('addin/LocalProConnector.esriAddinX',await fs.readFile(native));
 await copy('src/uia_client.mjs','src/uia_client.mjs');
@@ -74,20 +75,42 @@ for(const filename of [...uiaFiles].sort()){
 await put('runtime/node.exe',await fs.readFile(path.join(assets,'runtime/node.exe')));
 await put('licenses/node-LICENSE.txt',await fs.readFile(path.join(assets,'licenses/node-LICENSE.txt')));
 await copy('LICENSE','LICENSE');
+await copy('README.md','README.md');
+await copy('README.zh-CN.md','README.zh-CN.md');
 await copy('VALIDATION.md','VALIDATION.md');
 await copy('AGENT_GUIDE.md','AGENT_GUIDE.md');
 await copy('CAPABILITIES.md','CAPABILITIES.md');
 await copy('docs/COVERAGE.md','docs/COVERAGE.md');
 await copy('docs/coverage-current.json','docs/coverage-current.json');
 await copy('docs/coverage-0.8.0.json','docs/coverage-0.8.0.json');
+await copy('docs/BENCHMARK.md','docs/BENCHMARK.md');
+await copy('docs/SOTA-ARCHITECTURE.md','docs/SOTA-ARCHITECTURE.md');
 await copy('vendor/arcgis-pro-mcp/LICENSE','licenses/arcgis-pro-mcp-LICENSE.txt');
-for(const file of ['arcpy_worker.py','spatial.py','drillholes.py','cartography.py','sections.py','section_path.py','contacts.py','geology.py','real_mine.py','real_mine_native.py','structural_model.py','model_products.py','runtime_tools.py','native_models.py','gp_values.py','model_section.py','tool_workflows.py','tool_models.py','gp_workflow.py']){
+for(const file of [
+  'arcpy_worker.py','warm_arcpy_worker.py','camel_ast_audit.py','camel_runner.py','carto_critic.py',
+  'open_geo_coprocessor.py','portal_bridge.py','spatial.py','drillholes.py','cartography.py',
+  'sections.py','section_path.py','contacts.py','geology.py','real_mine.py','real_mine_native.py',
+  'structural_model.py','model_products.py','runtime_tools.py','native_models.py','gp_values.py',
+  'model_section.py','tool_workflows.py','tool_models.py','gp_workflow.py',
+]){
   if(file==='arcpy_worker.py'){
     const source=await fs.readFile(path.join(ROOT,'src',file),'utf8');
-    const guard='        import arcpy\n';
-    if(!source.includes(guard))throw Error('Worker import boundary changed; review version guard');
-    await put('src/'+file,Buffer.from(source.replace(guard,guard+"        if arcpy.GetInstallInfo()['Version'].split('.')[:2] != ['3', '7']:\n            raise ValueError('UNSUPPORTED_PRO_VERSION: this distribution supports Pro 3.7')\n")));
+    const match=source.match(/^([ \t]*)import arcpy(\r?\n)/m);
+    if(!match)throw Error('Worker import boundary changed; review version guard');
+    const indent=match[1],eol=match[2];
+    const guard=match[0]+`${indent}if arcpy.GetInstallInfo()['Version'].split('.')[:2] != ['3', '7']:${eol}${indent}    raise ValueError('UNSUPPORTED_PRO_VERSION: this distribution supports Pro 3.7')${eol}`;
+    await put('src/'+file,Buffer.from(source.replace(match[0],guard)));
   }else await copy('src/'+file,'src/'+file);
+}
+for(const coreFile of [
+  'camel_sandbox.md','camel_table_sample.py','camel_windows.py','mount_acl.py',
+  'project_snapshot.py','recipe_native.py','recipe_verification.py',
+  'warm_worker_policy.json','worker_process.py',
+]){
+  await copy('src/core/'+coreFile,'src/core/'+coreFile);
+}
+for(const entry of await fs.readdir(path.join(ROOT,'recipes'),{withFileTypes:true})){
+  if(entry.isFile()&&entry.name.endsWith('.recipe.json'))await copy('recipes/'+entry.name,'recipes/'+entry.name);
 }
 await tree(path.join(ROOT,'src/drillhole_reuse'),'src/drillhole_reuse');
 await tree(path.join(ROOT,'src/modelbuilder_reuse'),'src/modelbuilder_reuse');
@@ -125,7 +148,7 @@ await copy('patches/manifest.json','licenses/local-patches/manifest.json');
 await copy('patches/'+localPatch.patch,'licenses/local-patches/'+localPatch.patch);
 const esbuild=await import(pathToFileURL(esbuildPath));
 const usedPackages=new Set();
-const entrypoints=['src/mcp.mjs','src/daemon.mjs','src/client.mjs','scripts/run-drillhole-workflow.mjs','scripts/confirm-business-native.mjs'];
+const entrypoints=['src/mcp.mjs','src/daemon.mjs','src/client.mjs','src/http_gateway.mjs','scripts/setup-hosts.mjs','scripts/run-drillhole-workflow.mjs','scripts/confirm-business-native.mjs'];
 for(const entry of entrypoints){
   const result=await esbuild.build({absWorkingDir:ROOT,entryPoints:[entry],outfile:path.join(output,entry),bundle:true,platform:'node',format:'esm',target:'node24',sourcemap:false,metafile:true,write:false,
     banner:{js:"import {createRequire as __shareCreateRequire} from 'node:module'; const require=__shareCreateRequire(import.meta.url);"+(entry==='src/daemon.mjs'?"\nimport {fileURLToPath as __shareFilePath} from 'node:url'; process.env.PYTHONPATH=__shareFilePath(new URL('../python_libs',import.meta.url));":"")},
@@ -162,6 +185,8 @@ for(const relative of [...selected].sort()){
   const bytes=await fs.readFile(path.join(output,relative));
   files.push({path:relative,bytes:bytes.length,sha256:sha(bytes)});
 }
-await fs.writeFile(path.join(output,'manifest.json'),JSON.stringify({name:'ArcGIS Pro Agent',version,nativeVersion,wireVersion:'0.4.2',protocol:'arcgis-pro-agent/v1',platform:'win-x64',supportedPro:'3.7.x',files},null,2));
+const wireVersion = nativeVersion.startsWith('2.') ? nativeVersion : '0.4.2';
+const protocol = nativeVersion.startsWith('2.') ? 'arcgis-pro-agent/v2' : 'arcgis-pro-agent/v1';
+await fs.writeFile(path.join(output,'manifest.json'),JSON.stringify({name:'ArcGIS Pro Agent',version,nativeVersion,wireVersion,protocol,platform:'win-x64',supportedPro:'3.7.x',files},null,2));
 await fs.writeFile(path.join(ROOT,'evidence/distribution/build.json'),JSON.stringify({at:new Date().toISOString(),output,version,files:files.length,bytes:files.reduce((s,f)=>s+f.bytes,0),allowlist:[...selected].sort(),excluded:['config.local.json','state/','workspace/','work/','evidence/','personal datasets/projects','host user configuration and logs'],coreSourceModified:true},null,2));
 console.log(JSON.stringify({output,version,files:files.length,logicalBytes:files.reduce((s,f)=>s+f.bytes,0)}));

@@ -122,3 +122,10 @@ test('changed Pro executable invalidates cached environment instead of running a
   await fs.writeFile(path.join(pro,'bin/ArcGISPro.exe'),'updated-version');
   await assert.rejects(configure(root),/ENVIRONMENT_CHANGED/);
 });
+
+test('bootstrap entrypoint starts the MCP stdio server via startArcgisMcpStdio',async()=>{
+  const mcp=await import('../src/mcp.mjs');
+  assert.equal(typeof mcp.startArcgisMcpStdio,'function');
+  const bootstrapSource=await fs.readFile(path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../distribution/bootstrap.mjs'),'utf8');
+  assert.match(bootstrapSource,/startArcgisMcpStdio\s*\(/);
+});

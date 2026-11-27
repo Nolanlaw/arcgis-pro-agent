@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +11,11 @@ import { datasetContainerPath, gpRequestSchema, prepareGp } from '../gp_contract
 
 const encoding = 'utf8';
 const frameLimit = 1024 * 1024;
-const launcherPath = fileURLToPath(new URL('./worker_process.py', import.meta.url));
+const launcherCandidates = [
+  fileURLToPath(new URL('./worker_process.py', import.meta.url)),
+  fileURLToPath(new URL('./core/worker_process.py', import.meta.url)),
+];
+const launcherPath = launcherCandidates.find(p => existsSync(p)) ?? launcherCandidates[0];
 const isolationIds = new Set(['windows_appcontainer', 'windows_restricted_job_object']);
 const pathKey = value => process.platform === 'win32' ? value.toLowerCase() : value;
 const text = z.string().min(1).max(4096);
