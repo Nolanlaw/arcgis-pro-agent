@@ -1,0 +1,65 @@
+{
+  "jobId": "30939a90-be8a-4fb4-92e5-3e1e9d456003",
+  "operationKey": "wave3-case-5",
+  "execution_status": "succeeded",
+  "verification_status": "unverified",
+  "persistence_status": "no_dataset_output",
+  "outputs": {
+    "status": "ok",
+    "isolation": {
+      "isolationMechanism": "windows_job_object",
+      "pid": 91676,
+      "launcherPid": 73992,
+      "activeProcessLimit": 1,
+      "identity": "windows_restricted_job_object",
+      "appContainerFallbackReason": "AppContainer launch failed: [WinError 2] 系统找不到指定的文件。",
+      "environmentKeys": [
+        "SYSTEMROOT"
+      ],
+      "arcpyLoaded": false,
+      "arcpyAvailable": false,
+      "socketExtensionAvailable": false
+    },
+    "summary": {
+      "steps": 2,
+      "succeededSteps": 2,
+      "datasetCount": 0,
+      "artifactCount": 1
+    },
+    "stepTrace": [
+      {
+        "sequence": 1,
+        "method": "read_table_sample",
+        "status": "succeeded"
+      },
+      {
+        "sequence": 2,
+        "method": "emit_result",
+        "status": "succeeded"
+      }
+    ],
+    "datasets": [],
+    "artifactHandles": [
+      {
+        "uri": "arcgis://artifacts/8debb662f9cd757b75912e6884dc25354d1d771e9a2d0655f2e04c705b733451",
+        "sha256": "8debb662f9cd757b75912e6884dc25354d1d771e9a2d0655f2e04c705b733451",
+        "bytes": 137
+      }
+    ],
+    "execution_status": "succeeded",
+    "persistence_status": "no_dataset_output"
+  },
+  "declared_outputs": [],
+  "residuals": null,
+  "checks": [],
+  "warnings": [],
+  "warning_count": 0,
+  "recovery": "Inspect the CodeAct step trace and declared outputs. Reconcile an interrupted write before retrying.",
+  "changes": null,
+  "input_evidence": {
+    "tier": "strict_sha256",
+    "honestCoverage": "full_sha256_of_inventoried_file_bytes",
+    "totalBytes": 247846,
+    "elapsedMs": 77.41149999998743
+  }
+}

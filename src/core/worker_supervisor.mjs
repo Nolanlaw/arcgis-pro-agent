@@ -299,7 +299,8 @@ export class WorkerSupervisor {
       });
     }
     if (settings.mode === 'isolated' && this.active) await this.queue(() => this.clearWarm());
-    return this.runIsolated(settings, requestPath, jobId, activity, beforeDispatch);
+    const script = request.mode === 'camel_table_sample' ? 'core/camel_table_sample.py' : 'arcpy_worker.py';
+    return this.runIsolated(settings, requestPath, jobId, activity, beforeDispatch, script);
   }
 
   track(jobId, tree, activity) {
@@ -335,10 +336,10 @@ export class WorkerSupervisor {
     }
   }
 
-  async runIsolated(settings, requestPath, jobId, activity, beforeDispatch) {
+  async runIsolated(settings, requestPath, jobId, activity, beforeDispatch, script) {
     beforeDispatch?.();
     const base = requestPath.slice(0, -5);
-    const tree = this.launch(settings, 'arcpy_worker.py', [requestPath], base + '.isolation.json', base + '.log');
+    const tree = this.launch(settings, script, [requestPath], base + '.isolation.json', base + '.log');
     this.track(jobId, tree, activity);
     const timer = settings.taskTimeoutMs === undefined ? null : setTimeout(() => {
       tree.stop(new Error(`Isolated worker timed out after ${settings.taskTimeoutMs} ms`))

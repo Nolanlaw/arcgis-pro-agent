@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import * as z from 'zod/v4';
 import { datasetContainerPath, localPath } from './core/mounts.mjs';
+import { gpParameterFields, requireGpParameters } from './core/named_gp_params.mjs';
 
 export { datasetContainerPath } from './core/mounts.mjs';
 
@@ -18,7 +19,7 @@ const parameter = z.lazy(() => z.union([
 
 export const gpRequestSchema = z.strictObject({
   tool:z.string().regex(/^[A-Za-z][A-Za-z0-9_]*$/),
-  parameters:z.array(parameter).max(256),
+  ...gpParameterFields(parameter),
   executionMode:z.enum(['create','query','in_place']).default('create'),
   outputPath:z.string().min(1).optional(), outputPaths:z.array(z.string().min(1)).max(256).optional(),
   inPlacePaths:z.array(z.string().min(1)).max(256).optional(), confirmInPlace:z.literal(true).optional(),
@@ -33,6 +34,7 @@ export const gpRequestSchema = z.strictObject({
     compression:z.enum(['NONE','LZ77','LZW','DEFLATE']).optional()
   }).optional()
 }).superRefine((v,ctx)=>{
+  requireGpParameters(v,ctx);
   if(v.executionMode==='create'&&!v.outputPath&&!v.outputPaths?.length)ctx.addIssue({code:'custom',message:'create requires an explicit outputPath or outputPaths'});
   if(v.executionMode==='query'&&(v.outputPath||v.outputPaths?.length))ctx.addIssue({code:'custom',message:'query cannot declare file outputs'});
   if(v.executionMode==='in_place'&&(!v.confirmInPlace||!v.inPlacePaths?.length))ctx.addIssue({code:'custom',message:'in_place requires confirmInPlace:true and explicit working-copy targets'});

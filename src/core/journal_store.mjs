@@ -11,10 +11,11 @@ export const unknownOutcome = error => ({ execution_status: 'unknown', verificat
 const reconciliationResolutions = new Set(['confirmed_applied', 'confirmed_not_applied', 'manual_cleanup_completed']);
 
 export class JournalStore {
-  constructor(stateDir, { workspaceRoot = stateDir, isReadOnly = () => false, recover = true } = {}) {
+  constructor(stateDir, { workspaceRoot = stateDir, isReadOnly = () => false, recover = true, diagnoseFailure = (_op, result) => result } = {}) {
     this.stateDir = stateDir;
     this.root = workspaceRoot;
     this.isReadOnly = isReadOnly;
+    this.diagnoseFailure = diagnoseFailure;
     mkdirSync(stateDir, { recursive: true });
     this.db = new DatabaseSync(path.join(this.stateDir, 'jobs.sqlite'));
     try {
@@ -198,9 +199,9 @@ export class JournalStore {
       const locks = keys.map(key => findLock.get(key)).filter(Boolean);
       const blockingJobs = [...new Set(locks.filter(lock => lock.lock_state === 'quarantined').map(lock => lock.job_id))];
       if (blockingJobs.length) {
-        this.change(id, 'failed', { ...notStarted, execution_status: 'rejected_before_execution',
+        this.change(id, 'failed', this.diagnoseFailure(op, { ...notStarted, execution_status: 'rejected_before_execution',
           error: 'RESOURCE_QUARANTINED: inspect the affected resources and call reconcile_outcome for ' + blockingJobs.join(', '),
-          quarantine: { blockingJobs } });
+          quarantine: { blockingJobs } }));
         return null;
       }
       if (locks.length) return null;

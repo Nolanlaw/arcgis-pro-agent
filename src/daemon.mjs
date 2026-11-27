@@ -35,6 +35,7 @@ const server = net.createServer(socket => {
         case 'inspect_context': result = await engine.context(a); break;
         case 'search_capabilities': result = engine.search(a.query, a.limit); break;
         case 'describe_capability': result = await engine.describe(a.capabilityId); break;
+        case 'diagnose_error': result = engine.diagnose(a); break;
         case 'prepare_operation': result = await engine.prepare(a); break;
         case 'restore_operation': result = await engine.restore(a); break;
         case 'start_job': case 'execute_workflow': result = engine.start(a); break;
@@ -42,6 +43,7 @@ const server = net.createServer(socket => {
         case 'get_job_progress': result = await engine.progress(a.jobId,a.afterSequence,a.limit); break;
         case 'read_capability': result = await engine.readCapability(a); break;
         case 'execute_operation': result = await engine.executeOperation(a); break;
+        case 'execute_gis_code': result = await engine.executeGisCode(a); break;
         case 'operation_wait_state': result = engine.journal.operationState(a.operationKey); break;
         case 'cancel_job': result = await engine.cancel(a.jobId); break;
         case 'reconcile_outcome': result = engine.reconcileOutcome(a); break;
@@ -52,7 +54,11 @@ const server = net.createServer(socket => {
           break;
         default: throw new Error('Unknown companion action');
       }
-      if (formatted) result = await compactPayload(action, result ?? { found: false }, artifacts, inlineBudgetBytes);
+      if (formatted) {
+        const codeAct = action === 'execute_gis_code' ? result?.result?.outputs : null;
+        result = await compactPayload(action, result ?? { found: false }, artifacts, inlineBudgetBytes);
+        if (codeAct && result.artifactHandle) result.summary = codeAct.summary;
+      }
       socket.end(JSON.stringify({ id: request.id, result }) + '\n');
     } catch (e) { socket.end(JSON.stringify({ id: request?.id ?? null, error: e.message }) + '\n'); }
   });

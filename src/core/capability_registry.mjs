@@ -2,6 +2,8 @@ import * as z from 'zod/v4';
 import { definitions, inputSchema } from '../../vendor/arcgis-pro-mcp/tools.mjs';
 import { authoringDescriptions, authoringSchemas, authoringReads, helperActions } from '../native_authoring.mjs';
 import { gpRequestSchema } from '../gp_contract.mjs';
+import { gpParameterFields, requireGpParameters } from './named_gp_params.mjs';
+import { codeActGpTools, codeActSchema } from './camel_sandbox.mjs';
 
 const geologyModelFile = {
   note: 'Synthetic format example only. Create a reviewed UTF-8 JSON file inside the project; replace every example with explicit user-supplied geological data. Values within the domain can extrapolate beyond observations.',
@@ -37,8 +39,8 @@ const builtins = [
   },
   {
     id: 'run_gp_generic',
-    description: 'Run an installed GP with ordered parameters and explicit native layer/table references. Default create mode requires a new output. For tools that update existing data, executionMode:in_place and confirmInPlace:true bind and hash the actual workspace working-copy targets; pending edits must be saved separately first.',
-    schema: z.looseObject({processId:z.number().int().positive(),toolName:z.string().min(1),parameters:z.array(z.unknown()).max(256),targetLayerUris:z.array(z.string().min(1)).optional(),targetTableUris:z.array(z.string().min(1)).optional(),outputPath:z.string().min(1).optional(),executionMode:z.enum(['create','in_place']).default('create'),confirmInPlace:z.literal(true).optional(),requireSelection:z.boolean().optional(),environment:z.record(z.string(),z.unknown()).optional(),confirm:z.literal(true)}),
+    description: 'Run an installed GP with ordered or describe-bound named parameters and explicit native layer/table references. Default create mode requires a new output. For tools that update existing data, executionMode:in_place and confirmInPlace:true bind and hash the actual workspace working-copy targets; pending edits must be saved separately first.',
+    schema: z.looseObject({processId:z.number().int().positive(),toolName:z.string().min(1),...gpParameterFields(z.unknown()),targetLayerUris:z.array(z.string().min(1)).optional(),targetTableUris:z.array(z.string().min(1)).optional(),outputPath:z.string().min(1).optional(),executionMode:z.enum(['create','in_place']).default('create'),confirmInPlace:z.literal(true).optional(),requireSelection:z.boolean().optional(),environment:z.record(z.string(),z.unknown()).optional(),confirm:z.literal(true)}).superRefine(requireGpParameters),
   },
   {
     id: 'set_editing_enabled',
@@ -170,7 +172,7 @@ const builtins = [
   },
   {
     id: 'worker.gp',
-    description: 'Run an installed ArcPy tool with typed multivalue, ValueTable, FieldMappings, geometry or CRS inputs; multiple new outputs, an admitted scalar query, or explicitly confirmed workspace-copy editing. Describe real parameters first; same-user process, not a sandbox.',
+    description: 'Run an installed ArcPy tool with ordered or describe-bound named arguments and typed multivalue, ValueTable, FieldMappings, geometry or CRS inputs; multiple new outputs, an admitted scalar query, or explicitly confirmed workspace-copy editing. Runs in the installed ArcPy executor.',
     schema: gpRequestSchema,
     readOnly: args => args.executionMode === 'query',
   },
@@ -184,6 +186,28 @@ const builtins = [
     id: 'worker.describe',
     description: 'Read real installed GP parameter metadata.',
     readOnly: true,
+  },
+  {
+    id: 'diagnose_error',
+    description: 'Classify an Esri or control-plane error using observed probe signals and read its root-cause circuit state.',
+    schema: z.strictObject({ error: z.string().min(1).max(16000), signals: z.record(z.string(), z.boolean()).optional(), scopeKey: z.string().min(1).max(4096).optional() }),
+    local: true,
+    readOnly: true,
+  },
+  {
+    id: 'execute_gis_code',
+    description: 'Run a bounded Python computational workflow with bilingual tool discovery, taint-tracked data, typed GIS calls, and durable staged outputs.',
+    schema: codeActSchema,
+    local: true,
+    readOnly: false,
+    recovery: 'Inspect the CodeAct step trace and declared outputs. Reconcile an interrupted write before retrying.',
+    details: {
+      entryPoint: 'Call execute_operation with capabilityId execute_gis_code, a stable operationKey and the current authorizationScope.',
+      gisMethods: ['search_tools(query, limit)', 'describe_tool(tool)', 'dataset_schema(path)', 'verify(path, sums)',
+        'read_table_sample(path, fields, limit)', 'gp(tool, parameters, outputPath)', 'record_step(description)', 'emit_result(value)'],
+      admittedGpTools: codeActGpTools,
+      isolationPolicy: 'AST shape checking precedes the computational interpreter. A credential-free process, Windows Job Object and separate typed GIS broker mediate effects. strictAppContainer requires OS AppContainer isolation. The Job Object fallback receipt records the launch failure and inherited host identity.',
+    },
   },
   {
     id: 'worker.verify',
@@ -289,6 +313,12 @@ export class CapabilityRegistry {
   register(entry) {
     if (this.#entries.has(entry.id)) throw new Error('Duplicate capability: ' + entry.id);
     this.#entries.set(entry.id, { ...entry });
+  }
+
+  get size() { return this.#entries.size; }
+
+  searchEntries() {
+    return [...this.#entries.values()].map(({ id, description }) => ({ id, description }));
   }
 
   get(id) {

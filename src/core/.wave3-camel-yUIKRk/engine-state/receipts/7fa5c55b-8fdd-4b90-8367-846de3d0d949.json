@@ -1,0 +1,94 @@
+{
+  "jobId": "7fa5c55b-8fdd-4b90-8367-846de3d0d949",
+  "operationKey": "wave3-case-4",
+  "execution_status": "failed",
+  "verification_status": "unverified",
+  "persistence_status": "no_dataset_output",
+  "outputs": {
+    "status": "failed",
+    "errorCode": "CAMEL_TAINT_VIOLATION",
+    "error": "Untrusted data or data-dependent control reached gp",
+    "isolation": {
+      "isolationMechanism": "windows_job_object",
+      "pid": 58020,
+      "launcherPid": 78604,
+      "activeProcessLimit": 1,
+      "identity": "windows_restricted_job_object",
+      "appContainerFallbackReason": "AppContainer launch failed: [WinError 2] 系统找不到指定的文件。",
+      "environmentKeys": [
+        "SYSTEMROOT"
+      ],
+      "arcpyLoaded": false,
+      "arcpyAvailable": false,
+      "socketExtensionAvailable": false
+    },
+    "summary": {
+      "steps": 2,
+      "succeededSteps": 1,
+      "datasetCount": 0,
+      "artifactCount": 0
+    },
+    "stepTrace": [
+      {
+        "sequence": 1,
+        "method": "read_table_sample",
+        "status": "succeeded"
+      },
+      {
+        "sequence": 2,
+        "method": "gp",
+        "status": "failed",
+        "errorCode": "CAMEL_TAINT_VIOLATION"
+      }
+    ],
+    "datasets": [],
+    "artifactHandles": [],
+    "execution_status": "failed",
+    "persistence_status": "no_dataset_output"
+  },
+  "declared_outputs": [
+    "E:\\临时文件（processing）\\三维建模\\arcgis-pro-agent-v2\\src\\core\\.wave3-camel-yUIKRk\\fixture.gdb\\buffered"
+  ],
+  "residuals": null,
+  "checks": [],
+  "warnings": [],
+  "warning_count": 0,
+  "recovery": "Inspect the CodeAct step trace and declared outputs. Reconcile an interrupted write before retrying.",
+  "error": "CAMEL_TAINT_VIOLATION: Untrusted data or data-dependent control reached gp",
+  "changes": null,
+  "diagnosis": {
+    "errorCode": "CAMEL_TAINT_VIOLATION",
+    "rootCauseId": "untrusted_data_in_gis_control",
+    "severity": "critical",
+    "recommendedProbes": [
+      "Review the blocked broker method and sensitive argument trace"
+    ],
+    "remediationSteps": [
+      "Bind tool names, paths and authorization from the approved task before processing external data"
+    ],
+    "retryable": false,
+    "requiresHumanDecision": true,
+    "signalMatched": "code:CAMEL_TAINT_VIOLATION"
+  },
+  "consecutiveFailures": 3,
+  "circuitOpen": true,
+  "inputRequired": {
+    "kind": "human_decision",
+    "reason": "repeated_root_cause",
+    "scopeKey": "Wave 3 isolated CodeAct fixture",
+    "rootCauseId": "untrusted_data_in_gis_control",
+    "question": "Confirm the observed probe results and choose an authorized remediation before retrying.",
+    "recommendedProbes": [
+      "Review the blocked broker method and sensitive argument trace"
+    ],
+    "remediationSteps": [
+      "Bind tool names, paths and authorization from the approved task before processing external data"
+    ]
+  },
+  "input_evidence": {
+    "tier": "strict_sha256",
+    "honestCoverage": "full_sha256_of_inventoried_file_bytes",
+    "totalBytes": 247846,
+    "elapsedMs": 113.78710000000137
+  }
+}

@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { bridge } from '../vendor/arcgis-pro-mcp/bridge.mjs';
 import { listSessions } from '../vendor/arcgis-pro-mcp/server.mjs';
 import {UIAClient} from './uia_client.mjs';
-import { admitGpPaths, isGpQuery, prepareGp } from './gp_contract.mjs';
+import { admitGpPaths, gpRequestSchema, isGpQuery, prepareGp } from './gp_contract.mjs';
 import { CapabilityRegistry } from './core/capability_registry.mjs';
 import { JournalStore, notStarted, unknownOutcome } from './core/journal_store.mjs';
 import { negotiateConnectorHandshake } from './core/protocol.mjs';
@@ -14,6 +14,10 @@ import { WorkerSupervisor } from './core/worker_supervisor.mjs';
 import { datasetContainerPath, loadMounts } from './core/mounts.mjs';
 import { evidencePolicy, evidenceReceipt, fileSha256, fingerprintInputs } from './core/evidence_tiers.mjs';
 import { assessSemanticsTransfer } from './core/semantics_contract.mjs';
+import { compileGpArguments, gpToolKey } from './core/named_gp_params.mjs';
+import { SemanticSearch } from './core/semantic_search.mjs';
+import { diagnoseError, RootCauseCircuitBreaker } from './core/error_diagnostics.mjs';
+import { CamelSandbox } from './core/camel_sandbox.mjs';
 
 export { supportedProtocols } from './core/protocol.mjs';
 export { ArtifactStore } from './core/artifact_store.mjs';
@@ -42,11 +46,16 @@ export class Engine {
     this.pendingStarts = new Map();
     this.mounts = loadMounts({ ...this, mounts: options.mounts, config: options.config });
     this.capabilities = options.capabilityRegistry ?? new CapabilityRegistry();
+    this.gpMetadata = new Map();
+    this.diagnosticCircuit = new RootCauseCircuitBreaker(options.diagnostics);
+    this.previousDiagnostics = new Map();
     this.journal = new JournalStore(this.stateDir, {
       workspaceRoot: this.workspaceRoot, recover, isReadOnly: (id, args) => this.capabilities.isReadOnly(id, args),
+      diagnoseFailure: (op, result) => this.annotateDiagnostics(op, result),
     });
     this.db = this.journal.db;
     this.workerSupervisor = new WorkerSupervisor(this, options.workerPool);
+    this.codeAct = new CamelSandbox(this, { ...options.config?.codeAct, ...options.codeAct });
     this.restoreCatalog();
     setImmediate(() => this.pump());
   }
@@ -86,6 +95,7 @@ export class Engine {
   }
   async persistCatalog(value) {
     this.catalog = value; this.catalogStatus = { state: 'live', discoveredAt: now() };
+    this.gpMetadata.clear();
     try {
       const envelope = { schemaVersion: 1, source: this.catalogSource(), discoveredAt: this.catalogStatus.discoveredAt, value };
       const target = path.join(this.stateDir, 'catalog.json');
@@ -101,6 +111,12 @@ export class Engine {
   async progress(id, afterSequence = 0, limit = 100) {
     const job = this.get(id);
     const operation = this.journal.operationFor(job);
+    if (operation.capabilityId === 'execute_gis_code') {
+      const events = this.db.prepare("SELECT sequence, state, at, detail FROM events WHERE job_id=? AND sequence>? AND state IN ('codeact_step','codeact_gp_dispatch') ORDER BY sequence LIMIT ?")
+        .all(id, afterSequence, Math.max(1, Math.min(500, limit)))
+        .map(({ detail, ...event }) => ({ ...event, detail: JSON.parse(detail) }));
+      return { jobId: id, state: job.state, nativeProgress: false, events };
+    }
     if(['task_import','task_export','presentation_export','knowledge_create','knowledge_link_chart','exploration_create','exploration_remove','parcel_record_create','parcel_activate_record','parcel_build','animation_create','animation_keyframe','animation_remove_keyframe','animation_view_filter','animation_export'].includes(operation.capabilityId)) {
       const c=operation.context;
       const live=await this.invoke(operation.args.processId,{action:'get_ui_result',uiOperationKey:job.operation_key,requestId:crypto.randomUUID(),expectedInstance:c.state.instanceHandle,expectedProject:c.state.projectPath});
@@ -136,17 +152,38 @@ export class Engine {
   search(query = '', limit = 12) {
     limit = Math.max(1, Math.min(30, limit));
     const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
-    const matches = this.capabilities.search(terms, limit);
     const catalog = this.catalog;
-    const tools = (catalog?.tools ?? []).filter(t => terms.every(term => t.toLowerCase().includes(term))).slice(0, limit);
+    this.semanticSearch ??= new SemanticSearch();
+    if (this.searchCatalog !== catalog || this.searchRegistrySize !== this.capabilities.size) {
+      this.semanticSearch.index(this.capabilities.searchEntries(), catalog?.tools ?? null);
+      this.searchCatalog = catalog;
+      this.searchRegistrySize = this.capabilities.size;
+    }
+    const ranked = this.semanticSearch.search(query);
+    const legacyCapabilities = this.capabilities.search(terms, limit);
+    const capabilityMatches = ranked.filter(item => item.kind === 'capability')
+      .filter(item => this.capabilities.get(item.id)?.searchable !== false)
+      .map(({ id, description }) => {
+        const entry = this.capabilities.get(id);
+        return { id, description, ...(entry.native ? { readOnly: entry.readOnly } : {}), implemented: true };
+      });
+    const matches = [...new Map([...legacyCapabilities, ...capabilityMatches].map(item => [item.id, item])).values()].slice(0, limit);
+    const tools = terms.length ? ranked.filter(item => item.kind === 'geoprocessing' && (!catalog || item.installed))
+      .map(item => item.id).slice(0, limit) : (catalog?.tools ?? []).slice(0, limit);
     return { capabilities: matches, geoprocessing: tools, installedToolCount: catalog?.tools?.length ?? null, catalogStatus: this.catalogStatus,
-      note: catalog ? 'GP names from installed Pro; describe selected tools before calling run_gp_generic.' : 'Run worker.catalog once to discover installed GP tools.' };
+      note: catalog ? 'GP names from installed Pro; describe selected tools before calling run_gp_generic.' : 'Offline suggestions; run worker.catalog to confirm availability.',
+      ranked: ranked.slice(0, limit), searchEngine: 'fts5_bilingual_hybrid' };
   }
   capabilityCatalog() {
     return { capabilities: this.capabilities.search([], Infinity), installedToolCount: this.catalog?.tools?.length ?? null,
       catalogStatus: this.catalogStatus };
   }
   async describe(id) { return this.capabilities.describe(id); }
+  diagnose(request) {
+    const { error, signals, scopeKey } = this.capabilities.parse('diagnose_error', request);
+    const diagnosis = diagnoseError(error, signals);
+    return { ...diagnosis, ...(scopeKey && this.diagnosticCircuit.status(scopeKey, diagnosis)) };
+  }
   recovery(id) { return this.capabilities.recovery(id); }
   operationIntent({ capabilityId, arguments: args = {}, checks = [], authorizationScope, evidenceTier, strictHash, semantics }) {
     if (typeof authorizationScope !== 'string' || !authorizationScope.trim()) throw new Error('Current task authorization scope required');
@@ -190,7 +227,11 @@ export class Engine {
   async plan(intent, { observedContext = null } = {}) {
     const { capabilityId, checks, authorizationScope, evidenceTier } = intent;
     const capability = this.capabilities.get(capabilityId);
-    const args = structuredClone(intent.args);
+    let args = structuredClone(intent.args);
+    if (capabilityId === 'worker.gp' || capabilityId === 'run_gp_generic') {
+      args = compileGpArguments(args, this.gpMetadata.get(gpToolKey(args.tool ?? args.toolName)));
+      if (capabilityId === 'worker.gp') args = gpRequestSchema.parse(args);
+    }
     const sources = new Set(), mountWarnings = new Set(), pinned = new Set();
     const input = (filename, workspaceOnly = false) => {
       const admitted = this.mounts.check(filename, { workspaceOnly });
@@ -199,6 +240,12 @@ export class Engine {
       return admitted.path;
     };
     delete args.inputDigests;
+    let codeActInputs;
+    if (capabilityId === 'execute_gis_code') {
+      codeActInputs = this.codeAct.bind(args);
+      args.resources = codeActInputs.map(({ real }) => real);
+      for (const binding of codeActInputs) input(binding.declared);
+    }
     this.checkWrites(capabilityId, args, null);
     if (capabilityId === 'open_project') {
       args.projectPath=input(args.projectPath, true);
@@ -298,7 +345,7 @@ export class Engine {
       }
     }
     let context = null;
-    if (!capabilityId.startsWith('worker.')) {
+    if (!capabilityId.startsWith('worker.') && !capability.local) {
       context = observedContext ?? await this.context({ ...args, contextPurpose: capabilityId });
       if(capabilityId==='open_project') {
         if(!context.connector?.actions?.includes('open_project'))throw Error('Install a connector with native project opening');
@@ -381,7 +428,7 @@ export class Engine {
       ? { sourceBackend, ...intent.semantics, targetBackend: 'file' }
       : intent.semantics;
     return { capabilityId, args, checks, authorizationScope, context, recovery: this.recovery(capabilityId), intentHash: digest(intent),
-      writeBindings, ...(evidence && { evidence: { inputs: evidence.inputs, tier: evidence.evidenceTier, hash: evidence.hash,
+      writeBindings, ...(codeActInputs && { codeActInputs }), ...(evidence && { evidence: { inputs: evidence.inputs, tier: evidence.evidenceTier, hash: evidence.hash,
         paths: evidence.paths, pinned: [...pinned] }, input_evidence: evidenceReceipt(evidence) }),
       ...(mountWarnings.size > 0 && { mountWarnings: [...mountWarnings] }),
       ...(semantics && { semantics_transfer: assessSemanticsTransfer(semantics) }) };
@@ -491,6 +538,12 @@ export class Engine {
         next: 'Poll get_job / get_job_progress or read arcgis://jobs/{jobId}' };
   }
 
+  executeGisCode(request) {
+    const { arguments: args, capabilityId, authorizationScope, operationKey, waitMs, checks, evidenceTier, strictHash, ...direct } = request;
+    return this.executeOperation({ capabilityId: 'execute_gis_code', arguments: args ?? direct,
+      authorizationScope, operationKey, waitMs, checks, evidenceTier, strictHash });
+  }
+
   start(args) {
     const job = this.journal.start(args);
     if (job.state === 'queued') setImmediate(() => this.pump());
@@ -529,9 +582,29 @@ export class Engine {
   annotateResult(op, activity, result) {
     const inputEvidence = activity.inputEvidence ?? op.input_evidence;
     const mountWarnings = [...new Set([...(op.mountWarnings ?? []), ...(result.outputs?.mountWarnings ?? [])])];
-    return { ...result, ...(inputEvidence && { input_evidence: inputEvidence }),
+    return { ...this.annotateDiagnostics(op, result), ...(inputEvidence && { input_evidence: inputEvidence }),
       ...(op.semantics_transfer && { semantics_transfer: op.semantics_transfer }),
       ...(mountWarnings.length && { mountWarnings }) };
+  }
+  annotateDiagnostics(op, result) {
+    if (op.capabilityId === 'diagnose_error' || result.diagnosis) return result;
+    const scopeKey = op.authorizationScope;
+    const prior = this.previousDiagnostics.get(op.intentHash);
+    if (result.execution_status === 'succeeded') {
+      if (prior) {
+        this.diagnosticCircuit.recordSuccess(scopeKey, prior.rootCauseId);
+        this.previousDiagnostics.delete(op.intentHash);
+      }
+      return result;
+    }
+    if (!['failed', 'rejected_before_execution', 'save_failed', 'unknown'].includes(result.execution_status)) return result;
+    const value = result.outputs;
+    const message = [result.error, value?.error, value?.toolMessages, value?.messages].flat()
+      .map(item => typeof item === 'string' ? item : /error/i.test(item?.type ?? '') ? item.text : null)
+      .filter(Boolean).join('\n');
+    const diagnosis = diagnoseError({ code: value?.errorCode, message }, value?.diagnosticSignals);
+    this.previousDiagnostics.set(op.intentHash, diagnosis);
+    return { ...result, diagnosis, ...this.diagnosticCircuit.recordFailure(scopeKey, diagnosis) };
   }
   async execute(job, op, activity) {
     let value;
@@ -541,6 +614,11 @@ export class Engine {
     };
     try {
       beforeDispatch();
+      const previous = this.previousDiagnostics.get(op.intentHash);
+      const circuit = previous && this.diagnosticCircuit.status(op.authorizationScope, previous);
+      if (circuit?.circuitOpen) return { state: 'failed', result: { ...notStarted,
+        execution_status: 'rejected_before_execution', error: 'ROOT_CAUSE_CIRCUIT_OPEN: resolve the repeated diagnosis before retrying',
+        diagnosis: previous, ...circuit } };
       const writes = this.checkWrites(op.capabilityId, op.args, op.context);
       if (op.writeBindings && canonical(writes) !== canonical(op.writeBindings)) throw Error('STALE_OUTPUT: prepared path resolved to a different location');
       if (op.evidence) {
@@ -557,11 +635,23 @@ export class Engine {
         this.mounts.check(input.path);
         if (await this.fileDigest(input.path) !== input.sha256) throw new Error('STALE_INPUT: prepared workflow source changed');
       }
-      if (op.capabilityId.startsWith('worker.')) {
+      if (op.capabilityId === 'execute_gis_code') {
+        const codeAct = await this.codeAct.run(job, op, activity, beforeDispatch);
+        const execution = { ok: 'succeeded', failed: 'failed', unknown: 'unknown', cancelled: 'cancelled' }[codeAct.status];
+        const persistence = codeAct.status === 'unknown' ? 'inspect_staged_effects_before_replay'
+          : codeAct.datasets.length ? 'staged_datasets_reported' : 'no_dataset_output';
+        value = { ...codeAct, execution_status: execution, persistence_status: persistence };
+      } else if (op.capabilityId === 'diagnose_error') {
+        value = this.diagnose(op.args);
+      } else if (op.capabilityId.startsWith('worker.')) {
         if (op.args.scriptPath && await this.fileDigest(this.mounts.check(op.args.scriptPath, { workspaceOnly: true }).path) !== op.args.scriptSha256) throw new Error('STALE_SCRIPT: prepared script bytes changed');
         beforeDispatch();
         value = await this.worker({ ...op.args, mode: op.capabilityId.slice(7) }, job.id, activity, beforeDispatch);
         if (op.capabilityId === 'worker.catalog' && value.execution_status === 'succeeded') await this.persistCatalog(value);
+        if (op.capabilityId === 'worker.describe' && value.execution_status === 'succeeded' && Array.isArray(value.parameters)) {
+          const tool = value.tool ?? op.args.tool;
+          this.gpMetadata.set(gpToolKey(tool), { tool, parameters: value.parameters });
+        }
       } else {
         const c = op.context;
         const request={ ...op.args, action: op.capabilityId, requestId: job.id,
@@ -632,8 +722,11 @@ export class Engine {
     if (residuals?.checks.some(c=>c.exists || c.physical_components?.length)) residualWarnings.push({type:'ResidualOutput',text:'Stopped/failed GP left staged output; see declared_outputs and residuals. It is not an accepted analysis result.'});
     if (residuals?.inspection_status === 'failed') residualWarnings.push({type:'ResidualInspectionFailed',text:'Native GP stopped/failed, but staged output inspection did not finish. Inspect declared_outputs before recovery.'});
     warnings.push(...residualWarnings);
-    const result = { execution_status: execution, verification_status: verification, persistence_status: residuals ? 'staged_residuals_inspected_or_reported; output_not_accepted' : value.saved ? 'save_reported; independent reopen still required' : value.persisted || value.outputPath || declaredOutputs.length ? 'output_reported; verify readback' : value.persistence_status ?? 'not_saved_or_not_applicable',
+    const codeAct = op.capabilityId === 'execute_gis_code';
+    const result = { execution_status: execution, verification_status: verification, persistence_status: codeAct ? value.persistence_status
+      : residuals ? 'staged_residuals_inspected_or_reported; output_not_accepted' : value.saved ? 'save_reported; independent reopen still required' : value.persisted || value.outputPath || declaredOutputs.length ? 'output_reported; verify readback' : value.persistence_status ?? 'not_saved_or_not_applicable',
       outputs: value, declared_outputs:declaredOutputs, residuals, checks, warnings, warning_count: rawWarningCount + residualWarnings.length, recovery: op.recovery,
+      ...(codeAct && value.error && { error: value.errorCode + ': ' + value.error }),
       changes: value.rows ?? value.before ?? null };
     return { state: execution === 'cancelled' ? 'cancelled' : execution === 'failed' ? 'failed' : execution === 'unknown' ? 'outcome_unknown' : 'completed', result };
   }
@@ -642,7 +735,8 @@ export class Engine {
     const job = this.journal.requestCancellation(id);
     const activity = this.active.get(id);
     if (job.state === 'cancel_requested' && activity) {
-      if (activity.gpInFlight) activity.cancelDispatch ??= this.dispatchGpCancellation(job, activity);
+      if (activity.cancelCodeAct) activity.cancelDispatch ??= this.dispatchWorkerCancellation(job, activity.cancelCodeAct);
+      else if (activity.gpInFlight) activity.cancelDispatch ??= this.dispatchGpCancellation(job, activity);
       else {
         const cancelWorker = this.workerSupervisor.cancellation(id);
         if (cancelWorker) activity.cancelDispatch ??= this.dispatchWorkerCancellation(job, cancelWorker);
@@ -693,6 +787,7 @@ export class Engine {
     if (this.active.size || this.pendingStarts.size) throw new Error('Running jobs must finish or be reconciled before shutdown');
     this.uia.close?.();
     this.closed = true;
+    this.semanticSearch?.close();
     this.journal.close();
     return this.closePromise = this.workerSupervisor.close();
   }
