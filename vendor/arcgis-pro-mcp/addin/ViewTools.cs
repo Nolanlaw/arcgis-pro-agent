@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.IO;
 using ArcGIS.Desktop.Core;
 using ArcGIS.Desktop.Layouts;
 using ArcGIS.Desktop.Mapping;
@@ -48,22 +49,53 @@ internal static partial class ProTools
         throw new ArgumentException("Unknown view action");
     }
 
-    private static object Export(JsonElement r, string action) {
-            var format = S(r, "format"); if (format is not ("png" or "pdf")) throw new ArgumentException("Format must be png or pdf");
-            var path = NewOutput(S(r, "outputPath"), "." + format);
-            var dpi = I(r, "dpi", 150); Range(dpi, 72, 600, "dpi");
-            ExportFormat output = format == "png" ? new PNGFormat() : new PDFFormat();
-            output.OutputFileName = path; output.Resolution = dpi;
-            if (action == "export_map") {
-                var width = I(r, "width", 1920); var height = I(r, "height", 1080);
-                Range(width, 100, 10000, "width"); Range(height, 100, 10000, "height");
-                output.Width = width; output.Height = height;
-                View().Export(output);
-            } else {
-                var item = Project.Current.GetItems<LayoutProjectItem>().SingleOrDefault(i => i.Path == S(r, "layoutUri")) ?? throw new ArgumentException("Layout URI not found");
-                item.GetLayout().Export(output);
-            }
-            if (!System.IO.File.Exists(path)) throw new InvalidOperationException("Export did not create the requested output");
-            return new { outputPath = path, format, dpi, bytes = new System.IO.FileInfo(path).Length };
+    private static object Export(JsonElement r, string action)
+    {
+        var format = S(r, "format");
+        var preview = B(r, "preview");
+        if (preview && format is not ("png" or "jpeg")) throw new ArgumentException("INVALID_REQUEST: Preview requires PNG or JPEG");
+        if (format != "pdf" && new[] { "compressVectorGraphics", "geoRefInfo", "layersAndAttributes" }.Any(key => r.TryGetProperty(key, out _)) ||
+            format is not ("pdf" or "svg") && r.TryGetProperty("embedFonts", out _))
+            throw new ArgumentException("INVALID_REQUEST: The selected export format does not support these options");
+        var outputPath = S(r, "outputPath");
+        var extension = Path.GetExtension(outputPath).ToLowerInvariant();
+        var validExtension = format switch { "jpeg" => extension is ".jpg" or ".jpeg", "tiff" => extension is ".tif" or ".tiff", _ => extension == "." + format };
+        if (!validExtension) throw new ArgumentException("INVALID_REQUEST: Output extension must match the export format");
+        var path = NewOutput(outputPath);
+        var dpi = I(r, "dpi", 150);
+        Range(dpi, 72, 600, "dpi");
+        if (preview) dpi = Math.Min(dpi, 96);
+        bool Option(string key) => !r.TryGetProperty(key, out var value) || value.GetBoolean();
+        ExportFormat output = format switch {
+            "png" => new PNGFormat(),
+            "jpeg" => new JPEGFormat { ImageCompressionQuality = preview ? 70 : 90 },
+            "tiff" => new TIFFFormat(),
+            "svg" => new SVGFormat { DoEmbedFonts = Option("embedFonts") },
+            "pdf" => new PDFFormat {
+                DoEmbedFonts = Option("embedFonts"), DoCompressVectorGraphics = Option("compressVectorGraphics"),
+                HasGeoRefInfo = Option("geoRefInfo"), LayersAndAttributes = Optional(r, "layersAndAttributes") switch {
+                    null or "LayersOnly" => LayersAndAttributes.LayersOnly, "None" => LayersAndAttributes.None,
+                    "LayersAndAttributes" => LayersAndAttributes.LayersAndAttributes,
+                    _ => throw new ArgumentException("INVALID_REQUEST: Unknown PDF layersAndAttributes value")
+                }
+            },
+            _ => throw new ArgumentException("INVALID_REQUEST: Export format must be png, pdf, svg, jpeg or tiff")
+        };
+        output.OutputFileName = path;
+        output.Resolution = dpi;
+        if (action == "export_map") {
+            var width = I(r, "width", 1920); var height = I(r, "height", 1080);
+            Range(width, 100, 10000, "width"); Range(height, 100, 10000, "height");
+            var scale = preview ? Math.Min(1, 1200d / Math.Max(width, height)) : 1;
+            output.Width = (int)Math.Round(width * scale);
+            output.Height = (int)Math.Round(height * scale);
+            View().Export(output);
+        } else {
+            var item = Project.Current.GetItems<LayoutProjectItem>().SingleOrDefault(i => i.Path == S(r, "layoutUri")) ?? throw new ArgumentException("Layout URI not found");
+            item.GetLayout().Export(output);
+        }
+        var file = new FileInfo(path);
+        if (!file.Exists || file.Length == 0) throw new InvalidOperationException("Export did not create a usable output file");
+        return new { outputPath = path, format, dpi, bytes = file.Length, preview };
     }
 }

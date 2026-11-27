@@ -1,8 +1,9 @@
 using System.Collections.Concurrent;
-using System.Globalization;
+using System.Collections.Immutable;
 using System.Text.Json;
 using ArcGIS.Desktop.Core;
 using ArcGIS.Desktop.Core.Geoprocessing;
+using ArcGIS.Desktop.Framework.Threading.Tasks;
 
 namespace ProConnector;
 
@@ -26,25 +27,22 @@ internal static partial class ProTools
         public string ToolName { get; set; } = "";
         public string StartedUtc { get; set; } = "";
         public string? CompletedUtc { get; set; }
-        public bool IsRunning { get; set; } = true;
+        public volatile bool IsRunning = true;
         public string ExecutionStatus { get; set; } = "running";
         public int? ErrorCode { get; set; }
         public string? ReturnValue { get; set; }
         public string? HistoryId { get; set; }
         public string? ExecutionEventId { get; set; }
-        public long LastSequence { get; set; }
-
-        private readonly object _lock = new();
-        private readonly List<GpOperationEventRecord> _events = new();
+        private sealed record EventLog(long LastSequence, ImmutableList<GpOperationEventRecord> Events);
+        private EventLog log = new(0, ImmutableList<GpOperationEventRecord>.Empty);
         private const int MaxEvents = 1000;
 
         public void AddEvent(string eventName, string phase, string? message = null, string? messageType = null, int? errorCode = null, double? progressPos = null)
         {
-            lock (_lock)
-            {
+            ImmutableInterlocked.Update(ref log, previous => {
                 var record = new GpOperationEventRecord
                 {
-                    Sequence = ++LastSequence,
+                    Sequence = previous.LastSequence + 1,
                     TimestampUtc = DateTimeOffset.UtcNow.ToString("O"),
                     EventName = eventName,
                     Phase = phase,
@@ -53,24 +51,18 @@ internal static partial class ProTools
                     ErrorCode = errorCode,
                     ProgressPos = progressPos
                 };
-                if (_events.Count >= MaxEvents)
-                {
-                    _events.RemoveAt(0);
-                }
-                _events.Add(record);
-            }
+                var events = previous.Events.Count >= MaxEvents ? previous.Events.RemoveAt(0) : previous.Events;
+                return new EventLog(record.Sequence, events.Add(record));
+            });
+            AgentCompanionState.Progress(OperationKey, phase, message, progressPos);
         }
 
         public (List<GpOperationEventRecord> events, long nextSequence, bool hasMore) GetEvents(long afterSequence, int limit)
         {
-            lock (_lock)
-            {
-                var filtered = _events.Where(e => e.Sequence > afterSequence).ToList();
-                var page = filtered.Take(limit).ToList();
-                var hasMore = filtered.Count > limit;
-                var nextSeq = page.Count > 0 ? page.Max(e => e.Sequence) : afterSequence;
-                return (page, nextSeq, hasMore);
-            }
+            var observed = Volatile.Read(ref log);
+            var page = observed.Events.Where(e => e.Sequence > afterSequence).Take(limit).ToList();
+            var nextSeq = page.Count > 0 ? page[^1].Sequence : afterSequence;
+            return (page, nextSeq, observed.LastSequence > nextSeq);
         }
     }
 
@@ -88,7 +80,6 @@ internal static partial class ProTools
 
     private static object GetOperationEvents(JsonElement r)
     {
-        GuardProject(r);
         var key = S(r, "operationKey");
         var afterSequence = r.TryGetProperty("afterSequence", out var pSeq) ? pSeq.GetInt64() : 0L;
         var limit = I(r, "limit", 100);
@@ -136,29 +127,63 @@ internal static partial class ProTools
         };
     }
 
+    internal sealed record GpMessage(string Type, string Text);
+    internal sealed record GpHistoryItem(string? Id, string ToolPath, string Timestamp, string? ReturnValue,
+        bool IsFailed, bool IsCanceled, int ErrorCode, ImmutableArray<GpMessage> Messages);
+    private sealed record HistorySnapshot(long ProjectGen, string? ProjectPath, long Revision, DateTimeOffset ObservedAtUtc,
+        ImmutableArray<GpHistoryItem> Items);
+    private static HistorySnapshot history = new(-1, null, 0, DateTimeOffset.MinValue, []);
+    private static long historyRevision;
+    private static int historyQueued;
+
+    internal static void ScheduleHistoryRefresh()
+    {
+        Interlocked.Increment(ref historyRevision);
+        QueueHistoryRefresh();
+    }
+
+    private static void QueueHistoryRefresh()
+    {
+        if (Interlocked.Exchange(ref historyQueued, 1) == 0) _ = RefreshHistoryAsync();
+    }
+
+    private static async Task RefreshHistoryAsync()
+    {
+        var start = Interlocked.Read(ref historyRevision);
+        try { await QueuedTask.Run(() => RefreshGpHistory(start)); }
+        catch (Exception error) { System.Diagnostics.Trace.WriteLine("ProConnector GP history: " + error.Message); }
+        finally { Interlocked.Exchange(ref historyQueued, 0); }
+        if (Interlocked.Read(ref historyRevision) != start) QueueHistoryRefresh();
+    }
+
+    private static void RefreshGpHistory(long revision)
+    {
+        var generation = WorldStateTracker.Snapshot.ProjectGen;
+        var project = Project.Current;
+        var items = project?.GetItems<Item>().OfType<IGPHistoryItem>()
+            .OrderByDescending(h => h.TimeStamp)
+            .Take(500).Select(h => {
+                var result = h.GPResult;
+                return new GpHistoryItem((h as Item)?.ID, h.ToolPath, h.TimeStamp.ToString("O"), result?.ReturnValue,
+                    result?.IsFailed ?? false, result?.IsCanceled ?? false, result?.ErrorCode ?? 0,
+                    result?.Messages?.Select(m => new GpMessage(m.Type.ToString(), m.Text)).ToImmutableArray() ?? []);
+            })
+            .ToImmutableArray() ?? [];
+        if (generation == WorldStateTracker.Snapshot.ProjectGen)
+            Volatile.Write(ref history, new HistorySnapshot(generation, project?.Path, revision, DateTimeOffset.UtcNow, items));
+    }
+
     private static object GetGpHistory(JsonElement r)
     {
-        GuardProject(r);
+        var world = WorldStateTracker.Snapshot;
+        GuardObservedProject(r, world);
         var limit = I(r, "limit", 50);
         if (limit is < 1 or > 500) limit = 50;
-        if (Project.Current == null) return new { history = Array.Empty<object>(), count = 0, note = "Project is not open or not loaded" };
-
-        var items = Project.Current.GetItems<Item>().OfType<IGPHistoryItem>()
-            .OrderByDescending(h => h.TimeStamp)
-            .Take(limit)
-            .Select(h => new
-            {
-                id = (h as Item)?.ID,
-                toolPath = h.ToolPath,
-                timestamp = h.TimeStamp.ToString("O"),
-                returnValue = h.GPResult?.ReturnValue,
-                isFailed = h.GPResult?.IsFailed ?? false,
-                isCanceled = h.GPResult?.IsCanceled ?? false,
-                errorCode = h.GPResult?.ErrorCode ?? 0,
-                messages = h.GPResult?.Messages?.Select(m => new { type = m.Type.ToString(), text = m.Text }).ToArray()
-            })
-            .ToArray();
-
-        return new { history = items, count = items.Length };
+        var observed = Volatile.Read(ref history);
+        if (world.ProjectGen != observed.ProjectGen)
+            return new { history = Array.Empty<GpHistoryItem>(), count = 0, stale = true, observedAtUtc = (DateTimeOffset?)null };
+        var items = observed.Items.Take(limit).ToArray();
+        return new { history = items, count = items.Length, stale = observed.Revision != Interlocked.Read(ref historyRevision),
+            observedAtUtc = (DateTimeOffset?)observed.ObservedAtUtc };
     }
 }

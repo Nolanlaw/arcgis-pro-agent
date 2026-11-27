@@ -38,9 +38,20 @@ function engineFor({ root, cleanups }, codeAct = {}) {
   const engine = new Engine(root, { installRoot: repo, configPath, stateDir: path.join(root, 'engine-state'), codeAct });
   cleanups.push(() => engine.close());
   let index = 0;
-  return { engine, run: (code, options) => engine.executeGisCode({
-    code, ...options, authorizationScope: scope, operationKey: 'wave3-case-' + ++index, waitMs: 60000,
-  }) };
+  return {
+    engine,
+    run: async (code, options) => {
+      let res = await engine.executeGisCode({
+        code, ...options, authorizationScope: scope, operationKey: 'wave3-case-' + ++index, waitMs: 60000,
+      });
+      const deadline = Date.now() + 180000;
+      while (['queued', 'running', 'cancel_requested'].includes(res.state) && Date.now() < deadline) {
+        await delay(100);
+        res = engine.get(res.jobId ?? res.id);
+      }
+      return res;
+    },
+  };
 }
 
 async function exited(pid) {

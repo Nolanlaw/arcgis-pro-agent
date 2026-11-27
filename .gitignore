@@ -10,3 +10,5 @@ config.local.json
 **/*.pyc
 **/bin/
 **/obj/
+
+src/core/.wave3-camel-*/

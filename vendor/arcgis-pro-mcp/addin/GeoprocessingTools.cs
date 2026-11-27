@@ -16,14 +16,18 @@ internal static partial class ProTools
         new { name = "copy_features", sdkTool = "management.CopyFeatures", inputs = "exactly 1 feature layer", parameters = "outputPath" }
     }, notes = "Current input selections and definition queries may affect results. Outputs persist immediately; saving the APRX is separate. Existing outputs are never overwritten." };
 
-    private static async Task<object> RunGeoprocessing(JsonElement r)
+    private static async Task<object> RunGeoprocessing(JsonElement r, SemaphoreSlim writers, CancellationToken stop)
     {
         Confirm(r);
         var tool = S(r, "tool");
         if (tool == "project") throw new InvalidOperationException("USE_CHECKED_REPROJECT: freeze intended selection/query scope, then use worker.reproject with explicit CRS and transformation");
         if (!new[] { "buffer", "clip", "intersect", "copy_features" }.Contains(tool)) throw new ArgumentException("Geoprocessing tool is not allowed");
-        var prepared = await QueuedTask.Run(() => {
-            Guard(r);
+        var key = Optional(r, "operationKey") ?? Guid.NewGuid().ToString();
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        if (!Cancellations.TryAdd(key, cancel)) throw new InvalidOperationException("INVALID_REQUEST: Operation is already running");
+        using var activity = AgentCompanionState.Track(r, "G", key, tool);
+        try {
+        var prepared = await PrepareGp(r, writers, cancel.Token, () => {
             var uris = r.GetProperty("inputLayerUris").EnumerateArray().Select(e => e.GetString()).ToArray();
             if (uris.Length is < 1 or > 10) throw new ArgumentException("Provide 1–10 input layers");
             var layers = uris.Select(uri => View().Map.GetLayersAsFlattenedList().SingleOrDefault(l => l.URI == uri) as FeatureLayer
@@ -44,10 +48,20 @@ internal static partial class ProTools
             } else { sdkTool = "management.CopyFeatures"; values = Geoprocessing.MakeValueArray(layers[0], output); }
             return (sdkTool, values, output);
         });
+        AgentCompanionState.ThrowIfPaused();
+        AgentCompanionState.Progress(key, "executing", null, null);
         var result = await Geoprocessing.ExecuteToolAsync(prepared.sdkTool, prepared.values,
-            Geoprocessing.MakeEnvironmentArray(overwriteoutput: false), (CancellationToken?)null, null, GPExecuteToolFlags.AddToHistory | GPExecuteToolFlags.GPThread | GPExecuteToolFlags.RefreshProjectItems);
-        if (result.IsFailed || result.IsCanceled) throw new InvalidOperationException($"Geoprocessing failed/canceled ({result.ErrorCode}): " + string.Join("; ", result.Messages.Select(m => m.Text)));
-        return new { tool, outputPath = prepared.output, returnValue = result.ReturnValue, persisted = true, addedToMap = false,
+            Geoprocessing.MakeEnvironmentArray(overwriteoutput: false), cancel.Token, (name, value) => {
+                if (name == "OnProgressMessage") AgentCompanionState.Progress(key, "executing", value?.ToString(), null);
+                if (name == "OnProgressPos" && value is IConvertible position)
+                    AgentCompanionState.Progress(key, "executing", null, position.ToDouble(CultureInfo.InvariantCulture));
+            }, GPExecuteToolFlags.AddToHistory | GPExecuteToolFlags.GPThread | GPExecuteToolFlags.RefreshProjectItems);
+        ScheduleHistoryRefresh();
+        if (result.IsCanceled) { activity.Complete("cancelled"); return new { operationKey = key, tool, executionStatus = "cancelled", outputPath = prepared.output }; }
+        if (result.IsFailed) throw new InvalidOperationException($"Geoprocessing failed ({result.ErrorCode}): " + string.Join("; ", result.Messages.Select(m => m.Text)));
+        activity.Complete();
+        return new { operationKey = key, tool, outputPath = prepared.output, returnValue = result.ReturnValue, persisted = true, addedToMap = false,
             messages = result.Messages.Select(m => new { type = m.Type.ToString(), text = m.Text }).ToArray() };
+        } finally { Cancellations.TryRemove(key, out _); }
     }
 }

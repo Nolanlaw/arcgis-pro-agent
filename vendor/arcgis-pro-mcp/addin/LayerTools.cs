@@ -18,7 +18,7 @@ internal static partial class ProTools
         Renderers.Add(token, new(Project.Current.Path, View().Map.URI, layer.URI, (CIMRenderer)CIMObject.Clone(layer.GetRenderer())));
         return token;
     }
-    private static CIMColor Color(string hex) {
+    internal static CIMColor Color(string hex) {
         if (!System.Text.RegularExpressions.Regex.IsMatch(hex, "^#[0-9a-fA-F]{6}$")) throw new ArgumentException("Color must be #RRGGBB");
         return ColorFactory.Instance.CreateRGBColor(Convert.ToByte(hex[1..3], 16), Convert.ToByte(hex[3..5], 16), Convert.ToByte(hex[5..7], 16));
     }

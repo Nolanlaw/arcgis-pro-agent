@@ -137,9 +137,9 @@ export const authoringSchemas={
  create_map:z.strictObject({processId:pid,name,mapType:z.enum(['Map','Scene']).default('Map'),confirm:z.literal(true)}),
  create_layout:z.strictObject({processId:pid,name,width:z.number().positive().finite(),height:z.number().positive().finite(),pageUnits:z.enum(['inches','millimeters']),confirm:z.literal(true)}),
  list_layout_elements:z.strictObject({processId:pid,layoutUri:uri}),
- layout_add_map_frame:z.strictObject({processId:pid,layoutUri:uri,mapUri:uri,name,envelope:box,confirm:z.literal(true)}),
+ layout_add_map_frame:z.strictObject({processId:pid,layoutUri:uri,mapUri:uri,name,envelope:box,cameraExtent:box.safeExtend({wkid:z.number().int().positive()}).optional(),confirm:z.literal(true)}),
  layout_add_text:z.strictObject({processId:pid,layoutUri:uri,name,text:z.string().max(65536),envelope:box,fontSize:z.number().positive().max(500).default(12),confirm:z.literal(true)}),
- layout_add_legend:z.strictObject({processId:pid,layoutUri:uri,mapFrameName:name,name,envelope:box,confirm:z.literal(true)}),
+ layout_add_legend:z.strictObject({processId:pid,layoutUri:uri,mapFrameName:name,name,envelope:box,layerUris:z.array(uri).min(1).max(100).optional(),confirm:z.literal(true)}),
  layout_update_element:z.strictObject({processId:pid,layoutUri:uri,elementName:name,newName:name.optional(),text:z.string().max(65536).optional(),visible:z.boolean().optional(),locked:z.boolean().optional(),envelope:box.optional(),confirm:z.literal(true)})
  .refine(v=>['newName','text','visible','locked','envelope'].some(k=>k in v),{message:'Provide at least one element change'}),
  layout_remove_element:z.strictObject({processId:pid,layoutUri:uri,elementName:name,confirm:z.literal(true)}),

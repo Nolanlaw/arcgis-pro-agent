@@ -15,14 +15,35 @@ namespace ProConnector;
 
 internal static partial class ProTools
 {
-    internal const string AgentVersion = "0.4.2";
+    internal const string AgentVersion = "2.0.0";
+    internal const string LegacyVersion = "0.4.2";
+    internal const string AgentProtocol = "arcgis-pro-agent/v2";
+    internal const string LegacyProtocol = "arcgis-pro-agent/v1";
+#if ARCGIS_PRO_NET8
+    private const string TargetFramework = "net8.0-windows";
+#else
+    private const string TargetFramework = "net10.0-windows";
+#endif
+    private static readonly string[] Features = [
+        "gp_events", "typed_gp_args", "gp_history", "arcade", "atomic_feature_batch", "map_cim", "native_geometry",
+        "layout_authoring", "ui_gp_history_binding", "native_sketch", "project_objects", "presentation_page_comparison",
+        "task_file_preflight", "native_operation_status", "four_lane_concurrency", "resource_etag_events",
+        "world_snapshot_cache", "predicate_spatial_query", "keyset_pagination", "batch_cursor_edit",
+        "chained_edit_operation", "patch_cim_rfc6902", "diagnose_locks", "layout_extended_authoring",
+        "export_extended_formats", "companion_dockpane"
+    ];
     internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string, object> UiResults = new();
     internal static void GuardHandshake(JsonElement r)
     {
-        foreach (var pair in new[] { ("expectedSoftware", "ArcGISPro"), ("expectedProtocol", "arcgis-pro-agent/v1"), ("expectedAddinVersion", AgentVersion) })
-            if (Optional(r, pair.Item1) is string required && required != pair.Item2)
-                throw new InvalidOperationException($"INCOMPATIBLE_HANDSHAKE: {pair.Item1} requires {required}; actual {pair.Item2}");
+        if (Optional(r, "expectedSoftware") is string software && software != "ArcGISPro")
+            throw new InvalidOperationException($"INCOMPATIBLE_HANDSHAKE: expectedSoftware requires {software}; actual ArcGISPro");
+        if (Optional(r, "expectedProtocol") is string protocol && protocol is not (AgentProtocol or LegacyProtocol))
+            throw new InvalidOperationException($"INCOMPATIBLE_HANDSHAKE: expectedProtocol requires {protocol}; actual {AgentProtocol}");
+        if (Optional(r, "expectedAddinVersion") is string version && version is not (AgentVersion or LegacyVersion))
+            throw new InvalidOperationException($"INCOMPATIBLE_HANDSHAKE: expectedAddinVersion requires {version}; actual {AgentVersion}");
     }
+    internal static string RequestProtocol(JsonElement r) => Optional(r, "expectedProtocol") ??
+        (Optional(r, "expectedAddinVersion") == LegacyVersion ? LegacyProtocol : AgentProtocol);
     internal static readonly string[] Actions = [
         "ping", "open_project", "get_map", "get_fields", "get_selection", "set_visibility", "rename_layer",
         "query_features", "get_layer_source", "select_features", "clear_selection", "zoom_to",
@@ -32,20 +53,55 @@ internal static partial class ProTools
         "list_layouts", "export_map", "export_layout", "list_geoprocessing_tools", "run_geoprocessing",
         "update_attributes", "create_feature", "get_project_state", "save_edits", "save_project",
         "inspect_context", "run_gp_generic", "set_editing_enabled", "invoke_command", "get_cim", "set_cim", "save_project_as", "open_gp_tool", "get_ui_result",
-        "get_operation_events", "get_gp_history", "evaluate_arcade", "edit_feature_batch", "add_table", "list_tables",
+        "get_operation_events", "get_gp_history", "cancel_operation", "get_world_snapshot", "dockpane_status", "dockpane_control",
+        "diagnose_locks", "patch_cim", "evaluate_arcade", "edit_feature_batch", "add_table", "list_tables",
         "edit_geometry", "query_geometry", "get_snapping", "set_snapping", "get_sketch", "set_sketch", "begin_sketch", .. LayoutAuthoringTools.Actions, .. ProjectObjectTools.Actions, .. KnowledgeTools.Actions, .. ExplorationTools.Actions, .. AnimationTools.Actions, .. VoxelTools.Actions, .. ParcelTools.Actions
     ];
+
+    internal static object ExecuteControl(JsonElement r, string action)
+    {
+        if (action == "ping") {
+            var protocol = RequestProtocol(r);
+            return new { connected = true, software = "ArcGISPro", protocol, instanceHandle = InstanceHandle,
+                processId = Environment.ProcessId, version = protocol == LegacyProtocol ? LegacyVersion : AgentVersion, connectorBuild = AgentVersion,
+                legacyProtocol = LegacyProtocol, legacyVersion = LegacyVersion, targetFramework = TargetFramework, features = Features,
+                sdkVersion = typeof(Map).Assembly.GetName().Version?.ToString(), actions = Actions,
+                activeOperationKeys = AgentCompanionState.Snapshot.ActiveOperations.Values.Where(operation => operation.Lane == "G")
+                    .Select(operation => operation.OperationKey).ToArray() };
+        }
+        GuardObservedProject(r);
+        return action switch {
+            "cancel_operation" => new { cancelRequested = RequestCancellation(S(r, "operationKey")), cancelled = false },
+            "get_operation_events" => GetOperationEvents(r),
+            "get_gp_history" => GetGpHistory(r),
+            "get_ui_result" => UiToolResult(r),
+            "get_world_snapshot" => WorldStateTracker.Describe(r),
+            "dockpane_status" => AgentCompanionState.Status(),
+            "dockpane_control" => AgentCompanionState.Control(r),
+            _ => throw new ArgumentException("Unknown control action")
+        };
+    }
+
+    internal static bool RequestCancellation(string key)
+    {
+        if (!Cancellations.TryGetValue(key, out var source)) return false;
+        try {
+            _ = source.CancelAsync().ContinueWith(task => System.Diagnostics.Trace.WriteLine(task.Exception),
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+            return true;
+        } catch (ObjectDisposedException) { return false; }
+    }
 
     internal static async Task<object> ExecuteAsync(JsonElement r)
     {
         var action = S(r, "action");
         if (!Actions.Contains(action)) throw new ArgumentException("Unknown action");
-        GuardHandshake(r);
-        if (action == "ping") return new { connected = true, software = "ArcGISPro", protocol = "arcgis-pro-agent/v1", instanceHandle = InstanceHandle, processId = Environment.ProcessId, version = AgentVersion, connectorBuild = "0.9.0", features = new[] { "gp_events", "typed_gp_args", "gp_history", "arcade", "atomic_feature_batch", "map_cim", "native_geometry", "layout_authoring", "ui_gp_history_binding", "native_sketch", "project_objects", "presentation_page_comparison", "task_file_preflight", "native_operation_status" }, sdkVersion = typeof(Map).Assembly.GetName().Version?.ToString(), actions = Actions, activeOperationKeys = Cancellations.Keys.ToArray() };
-        if (action == "get_operation_events") return GetOperationEvents(r);
-        if (action == "get_ui_result") return await UiToolResult(r);
         if (action == "inspect_context" && Optional(r,"contextPurpose")=="open_project")
             return await UI(()=>Task.FromResult(StartupContext()));
+        if (action == "inspect_context" && Optional(r, "mode") == "cached" && WorldStateTracker.Cached(r) is { } cached) {
+            VerifyFingerprint(r, cached.Fingerprint);
+            return cached;
+        }
         if (action == "open_project") return await OpenProjectAsync(r);
         if (Project.Current == null) throw new InvalidOperationException("PROJECT_NOT_READY: wait for the project to finish loading");
         if (VoxelTools.Actions.Contains(action)) return await VoxelTools.DispatchAsync(action,r);
@@ -86,7 +142,7 @@ internal static partial class ProTools
             }
         }
         if (LayoutAuthoringTools.Actions.Contains(action)) return await LayoutAuthoringTools.DispatchAsync(action,r);
-        if (action == "get_gp_history") return await QueuedTask.Run(() => GetGpHistory(r));
+        if (action == "diagnose_locks") return await DiagnoseLocks(r);
         if (action == "evaluate_arcade") return await QueuedTask.Run(() => EvaluateArcade(r));
         if (action == "edit_feature_batch") return await QueuedTask.Run(() => EditFeatureBatch(r));
         if (action == "edit_geometry") return await QueuedTask.Run(() => EditGeometry(r));
@@ -108,7 +164,6 @@ internal static partial class ProTools
             var table = StandaloneTableFactory.Instance.CreateStandaloneTable(source, View().Map);
             return (object)new { name = table.Name, uri = table.URI, saved = false };
         });
-        if (action == "run_gp_generic") return await RunGenericGp(r);
         if (action == "open_gp_tool") {
             var values = await QueuedTask.Run(() => {
                 Guard(r);
@@ -168,7 +223,6 @@ internal static partial class ProTools
                 return Task.FromResult<object>(new { invoked = true, resultVerified = false, note = "Command invocation is not task completion; inspect its actual result" });
             });
         }
-        if (action == "run_geoprocessing") return await RunGeoprocessing(r);
         if (action == "activate_map") {
             await QueuedTask.Run(() => Guard(r));
             var map = await QueuedTask.Run(() => Project.Current.GetItems<MapProjectItem>().Select(i => i.GetMap()).SingleOrDefault(m => m.URI == S(r, "mapUri"))
@@ -179,7 +233,7 @@ internal static partial class ProTools
                 else await FrameworkApplication.Panes.CreateMapPaneAsync(map);
                 return new { mapUri = map.URI, name = map.Name };
             });
-            for (var attempt = 0; attempt < 30; attempt++) {
+            for (var attempt = 0; attempt < 200; attempt++) {
                 if (await QueuedTask.Run(() => MapView.Active?.Map?.URI == map.URI)) return activated;
                 await Task.Delay(100);
             }
@@ -261,22 +315,25 @@ internal static partial class ProTools
         if (!Directory.Exists(Path.GetDirectoryName(path))) throw new DirectoryNotFoundException("Output parent folder must already exist.");
         return path;
     }
-    internal static object LayerInfo(Layer l) => new { uri = l.URI, name = l.Name, type = l.GetType().Name, visible = l.IsVisible, transparency = l.Transparency,
-        parentUri = l.Parent is GroupLayer group ? group.URI : null, selected = View().GetSelectedLayers().Any(s => s.URI == l.URI) };
+    internal static object LayerInfo(Layer l, IReadOnlySet<string>? selection = null) => new { uri = l.URI, name = l.Name, type = l.GetType().Name, visible = l.IsVisible, transparency = l.Transparency,
+        parentUri = l.Parent is GroupLayer group ? group.URI : null, selected = selection?.Contains(l.URI) ?? View().GetSelectedLayers().Any(s => s.URI == l.URI) };
 
     private static object Dispatch(JsonElement r, string action)
     {
-        if (action == "inspect_context") return Context(r);
+        if (action == "inspect_context") return InspectContext(r);
         Guard(r);
         if (action is "get_cim" or "set_cim") return Cim(r, action);
+        if (action == "patch_cim") return PatchCim(r);
         if (action == "list_maps") return new { maps = Project.Current.GetItems<MapProjectItem>().Select(i => { var m = i.GetMap(); return new { name = m.Name, uri = m.URI, type = m.MapType.ToString() }; }).ToArray() };
         if (action == "list_layouts") return new { layouts = Project.Current.GetItems<LayoutProjectItem>().Select(i => new { name = i.Name, uri = i.Path }).ToArray() };
         if (action == "list_geoprocessing_tools") return GpCatalog();
         if (action == "get_project_state") return new { path = Project.Current.Path, hasEdits = Project.Current.HasEdits, editingEnabled = Project.Current.IsEditingEnabled, readOnly = Project.Current.ReadOnly, projectDirty = Project.Current.IsDirty };
         if (action == "get_map") {
-            var map = View().Map;
+            var view = View();
+            var map = view.Map;
+            var selected = view.GetSelectedLayers().Select(layer => layer.URI).ToHashSet(StringComparer.Ordinal);
             return new { name = map.Name, uri = map.URI, type = map.MapType.ToString(), spatialReference = map.SpatialReference?.Wkid,
-                layers = map.GetLayersAsFlattenedList().Select(LayerInfo).ToArray(),
+                layers = map.GetLayersAsFlattenedList().Select(layer => LayerInfo(layer, selected)).ToArray(),
                 elevationSurfaces = map.GetElevationSurfaceLayers().Select(s => new { uri = s.URI, name = s.Name, verticalExaggeration = s.VerticalExaggeration }).ToArray() };
         }
         if (action is "get_camera" or "set_camera" or "zoom_to" or "set_vertical_exaggeration" or "export_map" or "export_layout") return ViewTool(r, action);

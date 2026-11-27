@@ -1,6 +1,8 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
-import { definitions, inputSchema, legacyActions } from './tools.mjs';
+import { definitions, legacyActions } from './tools.mjs';
+import { connectorActionSchema, connectorAuthoringSchema, nativeV2Capabilities } from '../../src/core/capability_registry.mjs';
+import { requireConnectorFeatures } from '../../src/core/protocol.mjs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -38,10 +40,15 @@ export async function listSessions({ exec = run } = {}) {
 // Fixed, strict schemas define discovery and validation in one place.
 export function createServer({ invoke = bridge, sessions = listSessions } = {}) {
   const server = new McpServer({ name: 'arcgis-pro-local', version: '0.3.1' });
-  for (const [name, title, description, shape, readOnlyHint, destructiveHint, idempotentHint] of definitions) {
+  const tools = definitions.map(([name, title, description, shape, readOnlyHint, destructiveHint, idempotentHint]) =>
+    [name, title, description, connectorActionSchema(name, shape), readOnlyHint, destructiveHint, idempotentHint]);
+  for (const { id, description, schema, readOnly } of nativeV2Capabilities) tools.push([id, id, description, schema, readOnly, false, readOnly]);
+  for (const id of ['layout_add_text', 'layout_update_element']) tools.push([id, id,
+    'Create or update editable native layout text and typography.', connectorAuthoringSchema(id), false, false, false]);
+  for (const [name, title, description, schema, readOnlyHint, destructiveHint, idempotentHint] of tools) {
     server.registerTool(name, {
       title, description,
-      inputSchema: inputSchema(name, shape),
+      inputSchema: schema,
       annotations: {
         readOnlyHint, destructiveHint, idempotentHint,
         // Map data may come from remote services, even over a local pipe.
@@ -53,6 +60,7 @@ export function createServer({ invoke = bridge, sessions = listSessions } = {}) 
         const { processId: pid, ...parameters } = args;
         if (name !== 'list_sessions' && !legacyActions.has(name)) {
           const status = await invoke(pid, { action: 'ping' });
+          requireConnectorFeatures(status, name, parameters);
           if (!status.actions?.includes(name)) throw new Error('This tool requires Pro Add-in 0.3.0 or newer. Install the new .esriAddinX and reopen Pro after saving your work.');
         }
         const value = name === 'list_sessions' ? await sessions() : await invoke(pid, { action: name, ...parameters });

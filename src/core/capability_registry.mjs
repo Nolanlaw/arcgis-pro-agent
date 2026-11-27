@@ -1,5 +1,5 @@
 import * as z from 'zod/v4';
-import { definitions, inputSchema } from '../../vendor/arcgis-pro-mcp/tools.mjs';
+import { definitions, inputSchema, outputPathProblem } from '../../vendor/arcgis-pro-mcp/tools.mjs';
 import { authoringDescriptions, authoringSchemas, authoringReads, helperActions } from '../native_authoring.mjs';
 import { gpRequestSchema } from '../gp_contract.mjs';
 import { gpParameterFields, requireGpParameters } from './named_gp_params.mjs';
@@ -15,6 +15,107 @@ import { RecipeRegistry } from './recipe_registry.mjs';
 
 export const explainPlanSchema = z.strictObject({ plan: spatialPlanSchema });
 const filePath = z.string().min(1).max(4096);
+const nativePid = z.number().int().positive();
+const nativeUri = z.string().min(1).max(4096);
+const objectId = z.string().regex(/^[0-9]{1,19}$/).refine(value => BigInt(value) <= 9223372036854775807n);
+const etags = z.record(nativeUri, z.string().min(1).max(128)).optional();
+const pageBox = z.strictObject({ xmin: z.number(), ymin: z.number(), xmax: z.number(), ymax: z.number() })
+  .refine(box => box.xmax > box.xmin && box.ymax > box.ymin, 'Envelope must have positive dimensions');
+const featurePredicate = z.lazy(() => z.union([
+  z.strictObject({ op: z.enum(['and', 'or']), children: z.array(featurePredicate).min(1).max(32) }),
+  z.strictObject({ op: z.literal('not'), child: featurePredicate }),
+  z.strictObject({ op: z.enum(['eq', 'ne', 'gt', 'ge', 'lt', 'le', 'like']), field: nativeUri, value: predicateValue }),
+  z.strictObject({ op: z.literal('in'), field: nativeUri, values: z.array(predicateValue).min(1).max(100) }),
+  z.strictObject({ op: z.enum(['is_null', 'not_null']), field: nativeUri }),
+]));
+const predicateValue = z.union([z.string().max(8192), z.number().refine(n => !Number.isInteger(n) || Number.isSafeInteger(n))]);
+const spatialFilter = z.strictObject({
+  envelope: pageBox.safeExtend({ wkid: z.number().int().positive() }).optional(),
+  geometryJson: z.string().min(2).max(500000).optional(),
+  spatialRelationship: z.enum(['intersects', 'contains', 'within', 'touches', 'overlaps']).default('intersects'),
+}).refine(filter => Boolean(filter.envelope) !== Boolean(filter.geometryJson), 'Supply exactly one envelope or geometryJson');
+const textStyle = {
+  fontName: z.string().min(1).max(255).optional(),
+  fontStyle: z.enum(['Regular', 'Bold', 'Italic', 'Bold Italic']).optional(),
+  color: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
+  horizontalAlignment: z.enum(['Left', 'Center', 'Right']).optional(),
+};
+const chain = { chainGroup: z.string().min(1).max(200).optional(), chainWithPrevious: z.boolean().optional() };
+const validChain = args => !args.chainWithPrevious || Boolean(args.chainGroup);
+const pointer = z.string().max(4096).regex(/^(?:\/(?:[^~]|~[01])*)?$/);
+const patchOperations = z.array(z.discriminatedUnion('op', [
+  z.strictObject({ op: z.literal('remove'), path: pointer }),
+  z.strictObject({ op: z.literal('add'), path: pointer, value: z.json() }),
+  z.strictObject({ op: z.literal('replace'), path: pointer, value: z.json() }),
+])).min(1).max(128);
+const layoutElement = {
+  processId: nativePid, layoutUri: nativeUri, name: z.string().min(1).max(255), envelope: pageBox, confirm: z.literal(true),
+};
+const mapSurround = { ...layoutElement, mapFrameName: nativeUri };
+const styleRef = { styleName: nativeUri.optional(), styleItemName: nativeUri.optional() };
+const hasStyle = args => Boolean(args.styleName) === Boolean(args.styleItemName);
+const dockText = z.string().min(1).max(4096);
+const dockControl = z.discriminatedUnion('command', [
+  ...['show', 'hide', 'resume', 'clear_conflicts'].map(command => z.strictObject({ processId: nativePid, command: z.literal(command) })),
+  z.strictObject({ processId: nativePid, command: z.literal('pause'), reason: dockText.optional() }),
+  z.strictObject({ processId: nativePid, command: z.literal('cancel_active'), targetOperationKey: dockText.optional() }),
+  z.strictObject({ processId: nativePid, command: z.literal('publish_plan'), summary: dockText }),
+  z.strictObject({ processId: nativePid, command: z.literal('record_conflict'), detail: dockText, resourceUri: nativeUri.optional(), pointer: pointer.optional() }),
+  z.strictObject({ processId: nativePid, command: z.literal('record_unknown_outcome'), targetOperationKey: dockText, detail: dockText }),
+  z.strictObject({ processId: nativePid, command: z.literal('resolve_unknown_outcome'), targetOperationKey: dockText, detail: dockText.optional() }),
+]);
+
+export const nativeV2Capabilities = [
+  ['get_world_snapshot', 'Read cached project revisions, freshness, active jobs and DockPane status.', z.strictObject({ processId: nativePid, expectedEtags: etags }), true],
+  ['diagnose_locks', 'Inspect local file geodatabase lock owners, map references and active edits.', z.strictObject({
+    processId: nativePid, datasetPath: filePath.optional(), layerUri: nativeUri.optional(),
+  }).refine(args => Boolean(args.datasetPath) !== Boolean(args.layerUri), 'Supply exactly one datasetPath or layerUri'), true],
+  ['patch_cim', 'Compare and patch one native CIM object using RFC 6902 add, replace and remove. Returns a reverse patch.', z.strictObject({
+    processId: nativePid, layerUri: nativeUri.optional(), mapUri: nativeUri.optional(), layoutUri: nativeUri.optional(),
+    operations: patchOperations, expectedValues: z.record(pointer, z.json()).optional(),
+    expectedDigest: z.string().regex(/^[a-f0-9]{64}$/i).optional(), expectedEtags: etags, confirm: z.literal(true),
+  }).refine(args => [args.layerUri, args.mapUri, args.layoutUri].filter(Boolean).length === 1, 'Supply exactly one target URI'), false],
+  ['dockpane_status', 'Read Agent Companion status, active jobs, conflicts and pending reconciliation.', z.strictObject({ processId: nativePid }), true],
+  ['dockpane_control', 'Show, pause, resume, cancel or update the shared Agent Companion state.', dockControl, false],
+  ['layout_add_scale_bar', 'Create a native scale bar bound to a named map frame.', z.strictObject({ ...mapSurround, ...styleRef }).refine(hasStyle, 'Supply both style names or neither'), false],
+  ['layout_add_north_arrow', 'Create a native north arrow bound to a named map frame.', z.strictObject({ ...mapSurround, ...styleRef }).refine(hasStyle, 'Supply both style names or neither'), false],
+  ['layout_add_picture', 'Embed a staged local picture into a layout.', z.strictObject({ ...layoutElement, path: filePath }), false],
+  ['layout_add_table_frame', 'Create a native table frame from one layer or standalone table in a named map frame.', z.strictObject({
+    ...mapSurround, layerUri: nativeUri.optional(), tableUri: nativeUri.optional(), fields: z.array(nativeUri).min(1).max(50).optional(), ...styleRef,
+  }).refine(args => Boolean(args.layerUri) !== Boolean(args.tableUri) && hasStyle(args), 'Supply one data URI and either both style names or neither'), false],
+].map(([id, description, schema, readOnly]) => ({ id, description, schema, readOnly, native: true,
+  requiresConnectorAction: true, verificationRead: readOnly }));
+
+export function connectorActionSchema(id, shape) {
+  if (id === 'query_features') return inputSchema(id, { ...shape, predicate: featurePredicate.optional(),
+    spatialFilter: spatialFilter.optional(), afterObjectId: z.union([objectId, z.number().int().nonnegative()]).nullable().optional(),
+    expectedEtags: etags,
+  }).refine(args => args.afterObjectId === undefined || args.offset === 0, 'Keyset pagination cannot be combined with a nonzero offset');
+  if (['export_map', 'export_layout'].includes(id)) return z.strictObject({
+    ...shape, format: z.enum(['png', 'pdf', 'svg', 'jpeg', 'tiff']),
+    embedFonts: z.boolean().optional(), compressVectorGraphics: z.boolean().optional(), geoRefInfo: z.boolean().optional(),
+    layersAndAttributes: z.enum(['None', 'LayersOnly', 'LayersAndAttributes']).optional(), preview: z.boolean().optional(),
+  }).superRefine((args, ctx) => {
+    const extension = { jpeg: /\.jpe?g$/i, tiff: /\.tiff?$/i }[args.format] ?? new RegExp('\\.' + args.format + '$', 'i');
+    const problem = outputPathProblem(args.outputPath) ?? (!extension.test(args.outputPath) ? 'Output extension must match format' : null);
+    if (problem) ctx.addIssue({ code: 'custom', path: ['outputPath'], message: problem });
+    if (args.preview && !['png', 'jpeg'].includes(args.format)) ctx.addIssue({ code: 'custom', message: 'Preview requires PNG or JPEG' });
+    if (args.format !== 'pdf' && ['compressVectorGraphics', 'geoRefInfo', 'layersAndAttributes'].some(key => args[key] !== undefined) ||
+        args.embedFonts !== undefined && !['pdf', 'svg'].includes(args.format)) ctx.addIssue({ code: 'custom', message: 'The selected export format does not support these options' });
+  });
+  if (['update_attributes', 'create_feature'].includes(id)) return inputSchema(id, { ...shape, ...chain }).refine(validChain, 'Chained edits require chainGroup');
+  return inputSchema(id, shape);
+}
+
+export function connectorAuthoringSchema(id) {
+  if (id === 'layout_add_text') return authoringSchemas[id].safeExtend(textStyle);
+  if (id === 'layout_update_element') return z.strictObject({ ...authoringSchemas[id].shape, ...textStyle,
+    fontSize: z.number().positive().max(500).optional(),
+  }).refine(args => ['newName', 'text', 'visible', 'locked', 'envelope', 'fontSize', ...Object.keys(textStyle)]
+    .some(key => args[key] !== undefined), 'Provide at least one element change');
+  if (id === 'edit_geometry') return authoringSchemas[id].safeExtend(chain).refine(validChain, 'Chained edits require chainGroup');
+  return authoringSchemas[id];
+}
 const fieldName = z.string().min(1).max(512);
 const columns = z.array(fieldName).min(1).max(512);
 const scalar = z.union([z.string().max(32768), z.number(), z.boolean()]);
@@ -91,6 +192,8 @@ const builtins = [
   {
     id: 'inspect_context',
     description: 'Read project/map/layer identity, selected IDs and tracked-row digests.',
+    schema: z.looseObject({ processId: nativePid, mode: z.enum(['live', 'cached']).optional(),
+      includeCimDigests: z.boolean().optional(), expectedEtags: etags }),
     readOnly: true,
     verificationRead: true,
   },
@@ -175,7 +278,7 @@ const builtins = [
   {
     id: 'edit_feature_batch',
     description: 'Atomically apply heterogeneous per-row changes and optional feature creates. Every changed field requires its expected value; no automatic save of pending user edits.',
-    schema: z.strictObject({processId:z.number().int().positive(),layerUri:z.string().min(1),confirm:z.literal(true),updates:z.array(z.strictObject({objectId:z.string().regex(/^[0-9]+$/).refine(s=>BigInt(s)<=9223372036854775807n),values:z.record(z.string(),z.unknown()),expectedValues:z.record(z.string(),z.unknown())})).max(100).default([]),creates:z.array(z.strictObject({geometryJson:z.string().min(1).max(1048576),values:z.record(z.string(),z.unknown()).default({})})).max(100).default([])}).refine(a=>a.updates.length+a.creates.length>=1&&a.updates.length+a.creates.length<=100,{message:'Provide 1..100 edits'}),
+    schema: z.strictObject({processId:z.number().int().positive(),layerUri:z.string().min(1),confirm:z.literal(true),...chain,updates:z.array(z.strictObject({objectId:z.string().regex(/^[0-9]+$/).refine(s=>BigInt(s)<=9223372036854775807n),values:z.record(z.string(),z.unknown()),expectedValues:z.record(z.string(),z.unknown())})).max(100).default([]),creates:z.array(z.strictObject({geometryJson:z.string().min(1).max(1048576),values:z.record(z.string(),z.unknown()).default({})})).max(100).default([])}).refine(a=>a.updates.length+a.creates.length>=1&&a.updates.length+a.creates.length<=100,{message:'Provide 1..100 edits'}).refine(validChain, 'Chained edits require chainGroup'),
     requiresConnectorAction: true,
   },
   {
@@ -393,6 +496,7 @@ const builtins = [
 ];
 
 function standardRecovery(id) {
+  if (id === 'patch_cim') return 'apply inverseOperations with expectedDigest set to the observed afterDigest';
   if (id.includes('renderer')) return 'state_restore using upstream renderer token, with fresh context and same instance';
   if (['set_visibility', 'set_transparency', 'set_camera', 'rename_layer', 'set_cim'].includes(id)) return 'explicit before-state compensation; compare current state before restore';
   if (id.includes('gp') || id.startsWith('worker.') || id.startsWith('export')) return 'staged_output; inspect and retain or remove task-owned outputs';
@@ -406,14 +510,14 @@ export class CapabilityRegistry {
   constructor() {
     this.recipes = new RecipeRegistry();
     for (const [id, , description, shape, readOnly] of definitions) {
-      this.register({ id, description, schema: inputSchema(id, shape), readOnly,
+      this.register({ id, description, schema: connectorActionSchema(id, shape), readOnly,
         native: true, verificationRead: readOnly, searchable: id !== 'list_sessions' });
     }
     for (const [id, description] of Object.entries(authoringDescriptions)) {
-      this.register({ id, description, schema: authoringSchemas[id], readOnly: authoringReads.includes(id),
+      this.register({ id, description, schema: connectorAuthoringSchema(id), readOnly: authoringReads.includes(id),
         helper: helperActions.includes(id), requiresConnectorAction: !helperActions.includes(id) });
     }
-    for (const entry of [...builtins, ...analysisTools, ...this.recipes.capabilities()]) this.register(entry);
+    for (const entry of [...builtins, ...nativeV2Capabilities, ...analysisTools, ...this.recipes.capabilities()]) this.register(entry);
   }
 
   register(entry) {

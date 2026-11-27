@@ -19,18 +19,26 @@ internal static partial class ProTools
     internal static readonly string InstanceHandle = $"{Environment.ProcessId}:{Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks}";
     internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string, CancellationTokenSource> Cancellations = new();
     internal static string Hash(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
-    private static object Context(JsonElement r)
+    internal sealed record ContextObservation(string Fingerprint, object State, DateTimeOffset ObservedAtUtc,
+        long ProjectGen, IReadOnlyDictionary<string, string> Revisions, string Freshness, bool Stale);
+    internal static bool IncludeCimDigests(JsonElement r) => !r.TryGetProperty("includeCimDigests", out var enabled) || enabled.GetBoolean();
+
+    private static ContextObservation Context(JsonElement r)
     {
-        var map = MapView.Active?.Map;
+        var world = WorldStateTracker.Snapshot;
+        var includeCim = IncludeCimDigests(r);
+        var purpose = Optional(r, "contextPurpose");
+        var view = MapView.Active;
+        var map = view?.Map;
         var layers = map?.GetLayersAsFlattenedList().ToList() ?? new List<Layer>();
+        var selectedLayers = view?.GetSelectedLayers().Select(layer => layer.URI).ToHashSet(StringComparer.Ordinal);
         var targetUris = new HashSet<string>();
-        if (Optional(r, "layerUri") is string layerUri) targetUris.Add(layerUri);
+        if (purpose != "layout_add_table_frame" && Optional(r, "layerUri") is string layerUri) targetUris.Add(layerUri);
         foreach (var key in new[] { "inputLayerUris", "targetLayerUris" })
             if (r.TryGetProperty(key, out var uris)) foreach (var uri in uris.EnumerateArray()) targetUris.Add(uri.GetString()!);
         var ids = Optional(r, "contextPurpose") == "edit_feature_batch" && r.TryGetProperty("updates", out var edits)
             ? edits.EnumerateArray().Select(e => long.Parse(S(e, "objectId"))).Distinct().ToArray() : Ids(r);
         var targetData = new List<object>();
-        var purpose = Optional(r, "contextPurpose");
         var targetTables = r.TryGetProperty("targetTableUris", out var tableUris) ? tableUris.EnumerateArray().Select(t => t.GetString()).ToHashSet() : new HashSet<string?>();
         var standaloneTables = new List<object>();
         foreach (var item in map?.GetStandaloneTablesAsFlattenedList() ?? []) {
@@ -52,9 +60,11 @@ internal static partial class ProTools
         var cameraRelevant = purpose == null || purpose is "set_camera" or "zoom_to" or "export_map";
         foreach (var uri in targetUris.Order()) {
             var target = layers.SingleOrDefault(l => l.URI == uri) ?? throw new ArgumentException("Target layer not found in active map");
-            if(target is not FeatureLayer fl){
+            if (purpose == "patch_cim" || target is not FeatureLayer fl) {
                 if(ids.Length>0||B(r,"snapshotAllRows"))throw new ArgumentException("INVALID_REQUEST: row snapshots require a feature layer");
-                targetData.Add(new{uri,source=SourceInfo(target),definitionDigest=Hash(target.GetDefinition().ToJson()),rowCoverage="non-feature layer identity and definition; no row snapshot"});
+                targetData.Add(new { uri, source = SourceInfo(target),
+                    definitionDigest = includeCim ? Hash(target.GetDefinition().ToJson()) : WorldStateTracker.LayerDigest(target, world),
+                    rowCoverage = purpose == "patch_cim" ? "layer identity and definition; no row snapshot" : "non-feature layer identity and definition; no row snapshot" });
                 continue;
             }
             using var table = fl.GetTable(); using var def = table.GetDefinition(); using var sel = fl.GetSelection();
@@ -86,28 +96,65 @@ internal static partial class ProTools
             projectPath = Project.Current.Path, hasEdits = pendingRelevant ? (bool?)Project.Current.HasEdits : null, editingEnabled = editingRelevant ? (bool?)Project.Current.IsEditingEnabled : null,
             map = map == null ? null : new { uri = map.URI, name = map.Name, type = map.MapType.ToString(), wkid = map.SpatialReference?.Wkid },
             camera = cameraRelevant && MapView.Active?.Camera is { } camera ? CameraInfo(camera) : null,
-            layers = layers.Select(l => new { identity = LayerInfo(l), source = SourceInfo(l), definitionDigest = Hash(l.GetDefinition().ToJson()), selectionCount = l is FeatureLayer fl ? fl.SelectionCount : 0 }).ToArray(),
-            layouts = Project.Current.GetItems<ArcGIS.Desktop.Layouts.LayoutProjectItem>().Select(i => new { name = i.Name, uri = i.Path, digest = Hash(i.GetLayout().GetDefinition().ToJson()) }).ToArray(), targets = targetData, tables = standaloneTables,
-            targetMaps = Optional(r,"mapUri") is string targetMap ? Project.Current.GetItems<MapProjectItem>().Select(i=>i.GetMap()).Where(m=>m.URI==targetMap).Select(m=>new{uri=m.URI,digest=Hash(m.GetDefinition().ToJson())}).ToArray() : []
+            layers = layers.Select(l => new { identity = LayerInfo(l, selectedLayers), source = includeCim || targetUris.Contains(l.URI) ? SourceInfo(l) : null,
+                definitionDigest = includeCim ? Hash(l.GetDefinition().ToJson()) : targetUris.Contains(l.URI) ? WorldStateTracker.LayerDigest(l, world) : null,
+                selectionCount = l is FeatureLayer fl ? fl.SelectionCount : 0 }).ToArray(),
+            layouts = Project.Current.GetItems<ArcGIS.Desktop.Layouts.LayoutProjectItem>().Select(i => new { name = i.Name, uri = i.Path,
+                digest = includeCim ? Hash(i.GetLayout().GetDefinition().ToJson()) : null }).ToArray(), targets = targetData, tables = standaloneTables,
+            targetMaps = includeCim && Optional(r,"mapUri") is string targetMap ? Project.Current.GetItems<MapProjectItem>().Select(i=>i.GetMap()).Where(m=>m.URI==targetMap).Select(m=>new{uri=m.URI,digest=Hash(m.GetDefinition().ToJson())}).ToArray() : []
         };
-        return new { fingerprint = Hash(JsonSerializer.Serialize(state)), state };
+        return new ContextObservation(Hash(JsonSerializer.Serialize(state)), state, DateTimeOffset.UtcNow, world.ProjectGen,
+            world.Revisions, world.Stale ? "stale" : "current", world.Stale);
     }
+
+    private static ContextObservation InspectContext(JsonElement r)
+    {
+        GuardProject(r);
+        var world = WorldStateTracker.Snapshot;
+        WorldStateTracker.CheckEtags(r, world);
+        var context = Context(r);
+        VerifyFingerprint(r, context.Fingerprint);
+        WorldStateTracker.Remember(r, world, context);
+        return context;
+    }
+
+    private static void VerifyFingerprint(JsonElement r, string actual)
+    {
+        if (Optional(r, "expectedFingerprint") is string expected && expected != actual)
+            throw new InvalidOperationException("STALE_CONTEXT: map, target rows, selection, display, layout or edits changed; prepare again");
+    }
+
+    private static void GuardIdentity(JsonElement r, string? projectPath)
+    {
+        if (Optional(r, "requestDeadlineUtc") is string deadline && DateTimeOffset.UtcNow > DateTimeOffset.Parse(deadline)) throw new InvalidOperationException("EXPIRED_REQUEST: queued request cannot execute after its deadline");
+        if (Optional(r, "expectedInstance") is string instance && instance != InstanceHandle) throw new InvalidOperationException("STALE_INSTANCE: Pro was restarted");
+        if (Optional(r, "expectedProject") is string project && !string.Equals(project, projectPath, StringComparison.OrdinalIgnoreCase) &&
+            (string.IsNullOrEmpty(projectPath) || string.IsNullOrEmpty(project) || !System.IO.Path.GetFullPath(project).Equals(System.IO.Path.GetFullPath(projectPath), StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("STALE_PROJECT: current project changed");
+    }
+
+    internal static void GuardObservedProject(JsonElement r, WorldSnapshot? world = null) => GuardIdentity(r, (world ?? WorldStateTracker.Snapshot).ProjectPath);
+
     internal static void GuardProject(JsonElement r)
     {
         GuardHandshake(r);
-        if (Optional(r, "requestDeadlineUtc") is string deadline && DateTimeOffset.UtcNow > DateTimeOffset.Parse(deadline)) throw new InvalidOperationException("EXPIRED_REQUEST: queued request cannot execute after its deadline");
-        if (Optional(r, "expectedInstance") is string instance && instance != InstanceHandle) throw new InvalidOperationException("STALE_INSTANCE: Pro was restarted");
-        if (Optional(r, "expectedProject") is string project && !System.IO.Path.GetFullPath(project).Equals(System.IO.Path.GetFullPath(Project.Current.Path), StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("STALE_PROJECT: current project changed");
+        GuardIdentity(r, Project.Current?.Path);
+        if (Optional(r, "action") is string action && ConnectorModule.Lane(action) is 'E' or 'G')
+            AgentCompanionState.ThrowIfPaused();
     }
+
     internal static void Guard(JsonElement r)
     {
         GuardProject(r);
-        if (Optional(r, "expectedFingerprint") is string expected) {
-            string? current;
-            try { current = JsonSerializer.SerializeToElement(Context(r)).GetProperty("fingerprint").GetString(); }
+        WorldStateTracker.CheckEtags(r);
+        if (Optional(r, "expectedFingerprint") is not null) {
+            string current;
+            try { current = Context(r).Fingerprint; }
             catch (Exception ex) { throw new InvalidOperationException("STALE_CONTEXT: target cannot be read before execution: " + ex.Message); }
-            if (current != expected) throw new InvalidOperationException("STALE_CONTEXT: map, target rows, selection, display, layout or edits changed; prepare again");
+            VerifyFingerprint(r, current);
         }
+        if (Optional(r, "action") is string action && ConnectorModule.Lane(action) is 'E' or 'G')
+            AgentCompanionState.ThrowIfPaused();
     }
     private static object Cim(JsonElement r, string action)
     {
@@ -135,19 +182,35 @@ internal static partial class ProTools
         layer.SetDefinition(value);
         return new { layerUri = layer.URI, beforeDigest = Hash(before), beforeCimJson = before, afterDigest = Hash(layer.GetDefinition().ToJson()), saved = false };
     }
-    private static async Task<object> RunGenericGp(JsonElement r)
+    internal static Task<object> RunGpAsync(JsonElement request, string action, SemaphoreSlim writers, CancellationToken stop) =>
+        action == "run_gp_generic" ? RunGenericGp(request, writers, stop) : RunGeoprocessing(request, writers, stop);
+
+    private static async Task<T> PrepareGp<T>(JsonElement request, SemaphoreSlim writers, CancellationToken stop, Func<T> prepare)
+    {
+        await writers.WaitAsync(stop);
+        try {
+            AgentCompanionState.ThrowIfPaused();
+            return await QueuedTask.Run(() => {
+                if (Project.Current == null) throw new InvalidOperationException("PROJECT_NOT_READY: wait for the project to finish loading");
+                Guard(request);
+                return prepare();
+            });
+        } finally { writers.Release(); }
+    }
+
+    private static async Task<object> RunGenericGp(JsonElement r, SemaphoreSlim writers, CancellationToken stop)
     {
         if (S(r, "toolName").Equals("management.Project", StringComparison.OrdinalIgnoreCase) || S(r, "toolName").Equals("Project_management", StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("USE_CHECKED_REPROJECT: freeze intended selection/query scope, then use worker.reproject with explicit coordinate and transformation metadata");
-        Confirm(r); var key = S(r, "operationKey"); using var cancel = new CancellationTokenSource();
+        Confirm(r); var key = S(r, "operationKey"); var toolName = S(r, "toolName");
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(stop);
         if (!Cancellations.TryAdd(key, cancel)) throw new InvalidOperationException("Operation is already running");
         PruneOldGpOperations();
-        var opState = new GpOperationState { OperationKey = key, ToolName = S(r, "toolName"), StartedUtc = DateTimeOffset.UtcNow.ToString("O"), IsRunning = true, ExecutionStatus = "running" };
+        var opState = new GpOperationState { OperationKey = key, ToolName = toolName, StartedUtc = DateTimeOffset.UtcNow.ToString("O"), IsRunning = true, ExecutionStatus = "running" };
+        using var activity = AgentCompanionState.Track(r, "G", key, toolName);
         GpOperations[key] = opState;
         opState.AddEvent("Started", "initialized", $"Started tool {opState.ToolName}");
         try {
-            var historyBefore = await QueuedTask.Run(() => Project.Current.GetItems<Item>().OfType<IGPHistoryItem>().OfType<Item>().Select(h => h.ID).ToHashSet());
-            var prepared = await QueuedTask.Run(() => {
-                Guard(r);
+            var (prepared, historyBefore) = await PrepareGp(r, writers, cancel.Token, () => {
                 object? ConvertParameter(JsonElement e) {
                     if (e.ValueKind == JsonValueKind.Object) {
                         if (e.TryGetProperty("layerUri", out var uri)) {
@@ -198,7 +261,8 @@ internal static partial class ProTools
                     return e.ValueKind switch { JsonValueKind.Null => null, JsonValueKind.String => e.GetString(), JsonValueKind.Number => e.TryGetInt64(out var n) ? (object)n : e.GetDouble(), JsonValueKind.True => true, JsonValueKind.False => false,
                         JsonValueKind.Array => string.Join(";", e.EnumerateArray().Select(x => x.ToString())), _ => throw new ArgumentException("Unsupported GP parameter") };
                 }
-                return Geoprocessing.MakeValueArray(r.GetProperty("parameters").EnumerateArray().Select(ConvertParameter).ToArray());
+                var history = Project.Current.GetItems<Item>().OfType<IGPHistoryItem>().OfType<Item>().Select(h => h.ID).ToHashSet();
+                return (Geoprocessing.MakeValueArray(r.GetProperty("parameters").EnumerateArray().Select(ConvertParameter).ToArray()), history);
             });
             var env = new List<KeyValuePair<string, string>> { new("overwriteoutput", "False") };
             if (r.TryGetProperty("environment", out var settings)) foreach (var e in settings.EnumerateObject()) {
@@ -245,7 +309,8 @@ internal static partial class ProTools
             });
             IGPResult result;
             try {
-                result = await Geoprocessing.ExecuteToolAsync(S(r, "toolName"), prepared, env, cancel.Token, callback, GPExecuteToolFlags.GPThread | GPExecuteToolFlags.AddToHistory | GPExecuteToolFlags.RefreshProjectItems);
+                AgentCompanionState.ThrowIfPaused();
+                result = await Geoprocessing.ExecuteToolAsync(toolName, prepared, env, cancel.Token, callback, GPExecuteToolFlags.GPThread | GPExecuteToolFlags.AddToHistory | GPExecuteToolFlags.RefreshProjectItems);
             } finally { ArcGIS.Desktop.Core.Events.GPExecuteToolEvent.Unsubscribe(historySubscription); }
             opState.IsRunning = false;
             opState.CompletedUtc = DateTimeOffset.UtcNow.ToString("O");
@@ -278,6 +343,8 @@ internal static partial class ProTools
             }
             opState.HistoryId = historyId;
             opState.ExecutionEventId = executionEventId;
+            activity.Complete(opState.ExecutionStatus);
+            ScheduleHistoryRefresh();
             return new {
                 operationKey = key,
                 executionStatus = opState.ExecutionStatus,

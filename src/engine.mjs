@@ -5,13 +5,13 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import { bridge } from '../vendor/arcgis-pro-mcp/bridge.mjs';
+import { bridge, connectorLane } from '../vendor/arcgis-pro-mcp/bridge.mjs';
 import { listSessions } from '../vendor/arcgis-pro-mcp/server.mjs';
 import {UIAClient} from './uia_client.mjs';
 import { admitGpPaths, gpRequestSchema, isGpQuery, prepareGp } from './gp_contract.mjs';
 import { CapabilityRegistry } from './core/capability_registry.mjs';
 import { JournalStore, notStarted, unknownOutcome } from './core/journal_store.mjs';
-import { negotiateConnectorHandshake } from './core/protocol.mjs';
+import { negotiateConnectorHandshake, requireConnectorFeatures } from './core/protocol.mjs';
 import { WorkerSupervisor } from './core/worker_supervisor.mjs';
 import { datasetContainerPath, loadMounts } from './core/mounts.mjs';
 import { evidencePolicy, evidenceReceipt, fileSha256, fingerprintInputs } from './core/evidence_tiers.mjs';
@@ -66,7 +66,8 @@ export class Engine {
     this.diagnosticCircuit = new RootCauseCircuitBreaker(options.diagnostics);
     this.previousDiagnostics = new Map();
     this.journal = new JournalStore(this.stateDir, {
-      workspaceRoot: this.workspaceRoot, recover, isReadOnly: (id, args) => this.capabilities.isReadOnly(id, args),
+      // DockPane commands update the control plane and never take a project lock.
+      workspaceRoot: this.workspaceRoot, recover, isReadOnly: (id, args) => connectorLane(id) === 'C' || this.capabilities.isReadOnly(id, args),
       diagnoseFailure: (op, result) => this.annotateDiagnostics(op, result),
     });
     this.db = this.journal.db;
@@ -157,13 +158,18 @@ export class Engine {
       } catch (e) { return { ...s, compatible: false, error: e.message }; }
     })) };
   }
-  async context(args) {
-    if (!Number.isSafeInteger(args.processId) || args.processId <= 0) throw new Error('Explicit processId required');
-    const ping = await this.invoke(args.processId, { action: 'ping', requestId: crypto.randomUUID() });
+  async connect(processId) {
+    if (!Number.isSafeInteger(processId) || processId <= 0) throw new Error('Explicit processId required');
+    const ping = await this.invoke(processId, { action: 'ping', requestId: crypto.randomUUID() });
     const negotiated = negotiateConnectorHandshake(ping);
     if (!negotiated.compatible) throw new Error('Incompatible software/add-in protocol; do not mutate');
+    return { ping, connector: negotiated.connector };
+  }
+  async context(args, connection) {
+    const { connector } = connection ?? await this.connect(args.processId);
+    requireConnectorFeatures(connector, 'inspect_context', args);
     const observed = await this.invoke(args.processId, { ...args, action: 'inspect_context', requestId: crypto.randomUUID() });
-    return {...observed,connector:negotiated.connector};
+    return { ...observed, connector };
   }
   search(query = '', limit = 12) {
     limit = Math.max(1, Math.min(30, limit));
@@ -454,9 +460,30 @@ export class Engine {
         throw Error('MOUNT_READ_DENIED: Stage reviewed native object inputs inside this project', { cause: error });
       }
     }
+    if (capabilityId === 'diagnose_locks' && args.datasetPath) args.datasetPath = this.mounts.check(args.datasetPath).path;
+    if (capabilityId === 'layout_add_picture') {
+      args.path = input(args.path, true);
+      pinned.add(args.path);
+    }
     let context = null;
     if (!capabilityId.startsWith('worker.') && !capability.local) {
-      context = observedContext ?? await this.context({ ...args, contextPurpose: capabilityId });
+      const connection = observedContext ? null : await this.connect(args.processId);
+      const connector = observedContext?.connector ?? connection?.connector;
+      requireConnectorFeatures(connector, capabilityId, args);
+      if (capability.requiresConnectorAction && !connector?.actions?.includes(capabilityId)) throw new Error('Connected add-in does not implement this capability; install the current connector build');
+      const lane = connectorLane(capabilityId);
+      const liveUi = capabilityId === 'get_ui_result' && ['ui_action', 'ui_window_action'].includes(this.journal.operationForKey(args.uiOperationKey)?.capabilityId);
+      const scopedCim = capabilityId === 'patch_cim' && (args.expectedValues || args.expectedDigest || args.expectedEtags);
+      const fastRead = lane === 'C' && !liveUi || lane === 'R' && capabilityId !== 'inspect_context' && this.capabilities.isReadOnly(capabilityId, args);
+      const instanceHandle = connection?.ping.instanceHandle ?? connection?.ping._bridge?.instanceHandle;
+      // The native read checks its own target on the MCT. A preceding full
+      // inspect_context would serialize CIM and scan rows before every read.
+      if (observedContext) context = observedContext;
+      else if (connector?.features?.includes('four_lane_concurrency') && instanceHandle && fastRead) {
+        context = { state: { instanceHandle }, connector };
+      } else {
+        context = await this.context({ ...args, contextPurpose: capabilityId, ...(scopedCim && { includeCimDigests: false }) }, connection);
+      }
       if(capabilityId==='open_project') {
         if(!context.connector?.actions?.includes('open_project'))throw Error('Install a connector with native project opening');
         if(context.state.hasProject!==false||context.state.projectPath)throw Error('START_PAGE_REQUIRED: preserve the loaded project; select a Pro instance on its start page');
@@ -473,7 +500,6 @@ export class Engine {
         if(!args.parameters.some(p=>typeof p==='string'&&path.resolve(p)===path.resolve(args.expectedOutputPath)))throw Error('Expected UI output must be an explicit staged parameter');
         if(await fs.access(args.expectedOutputPath).then(()=>true,()=>false))throw Error('Expected UI output already exists');
       }
-      if (capability.requiresConnectorAction && !context.connector?.actions?.includes(capabilityId)) throw new Error('Connected add-in does not implement this capability; install the current connector build');
       if (capabilityId === 'run_gp_generic' && args.parameters?.some(p=>p&&typeof p==='object'&&!Array.isArray(p)&&!('layerUri' in p)) && !context.connector?.features?.includes('typed_gp_args')) throw new Error('Typed GP arguments require connector build 0.6.0 or newer');
       if (capabilityId === 'save_edits' && context.state.hasEdits && !args.confirmAllPendingEdits) throw new Error('Saving affects all pending edits');
       if (capabilityId === 'run_gp_generic') {
@@ -791,8 +817,9 @@ export class Engine {
         }
       } else {
         const c = op.context;
+        const comparedCim = op.capabilityId === 'patch_cim' && (op.args.expectedValues || op.args.expectedDigest || op.args.expectedEtags);
         const request={ ...op.args, action: op.capabilityId, requestId: job.id,
-          operationKey: job.operation_key, contextPurpose: op.capabilityId, requestDeadlineUtc: new Date(Date.parse(job.created) + (op.args.queueTimeoutMs ?? 600000)).toISOString(), expectedInstance: c.state.instanceHandle, expectedProject: c.state.projectPath, expectedFingerprint: readOnly ? undefined : c.fingerprint };
+          operationKey: job.operation_key, contextPurpose: op.capabilityId, requestDeadlineUtc: new Date(Date.parse(job.created) + (op.args.queueTimeoutMs ?? 600000)).toISOString(), expectedInstance: c.state.instanceHandle, expectedProject: c.state.projectPath, expectedFingerprint: readOnly || comparedCim || connectorLane(op.capabilityId) === 'C' ? undefined : c.fingerprint };
         const originalUi=op.capabilityId==='get_ui_result'?this.journal.operationForKey(op.args.uiOperationKey):null;
         const useHelper=this.capabilities.get(op.capabilityId)?.helper || ['ui_action','ui_window_action'].includes(originalUi?.capabilityId);
         if(useHelper) {
@@ -804,7 +831,7 @@ export class Engine {
           if(value._ui?.instanceHandle!==c.state.instanceHandle)throw Error('UIA instance identity mismatch');
         } else {
           beforeDispatch();
-          activity.gpInFlight = op.capabilityId === 'run_gp_generic';
+          activity.gpInFlight = op.capabilityId === 'run_gp_generic' || (op.capabilityId === 'run_geoprocessing' && c.connector?.features?.includes('four_lane_concurrency'));
           try { value = await this.invoke(op.args.processId,request); }
           finally { activity.gpInFlight = false; }
           if (value._bridge?.instanceHandle !== c.state.instanceHandle) throw new Error('Native instance identity mismatch');
@@ -821,7 +848,7 @@ export class Engine {
           next: 'Inspect the existing in-memory changes and file condition; retry only save_project, never replay the edits' } };
       }
       const precondition = e instanceof SpatialWorkflowBlocked ||
-        /STALE_|MOUNT_(?:READ_DENIED|WRITE_DENIED|INVALID_PATH):|INVALID_REQUEST:|EXPIRED_REQUEST|PROJECT_NOT_READY|START_PAGE_REQUIRED|UNKNOWN_CRS|EMPTY_SELECTION|UI_FOREGROUND_MISMATCH|UI_FOCUS_MISMATCH|UI_FOCUS_MISSING|UI_MODAL_ACTIVE|UI_POINT_OBSCURED|UI_INPUT_BUSY|UI_WINDOW_MISMATCH|UI_WINDOW_MISSING|UI_WINDOW_MINIMIZED|Credential controls require direct user input|Native command is unavailable in the current context|Target feature layer not found in active map|Concurrent change or expected value mismatch/.test(e.message);
+        /STALE_|CIM_CONFLICT:|HUMAN_PAUSED_IN_DOCKPANE:|CHAIN_NOT_AVAILABLE:|MOUNT_(?:READ_DENIED|WRITE_DENIED|INVALID_PATH):|INVALID_REQUEST:|EXPIRED_REQUEST|PROJECT_NOT_READY|START_PAGE_REQUIRED|UNKNOWN_CRS|EMPTY_SELECTION|UI_FOREGROUND_MISMATCH|UI_FOCUS_MISMATCH|UI_FOCUS_MISSING|UI_MODAL_ACTIVE|UI_POINT_OBSCURED|UI_INPUT_BUSY|UI_WINDOW_MISMATCH|UI_WINDOW_MISSING|UI_WINDOW_MINIMIZED|Credential controls require direct user input|Native command is unavailable in the current context|Target feature layer not found in active map|Concurrent change or expected value mismatch/.test(e.message);
       return { state: precondition || readOnly ? 'failed' : 'outcome_unknown', result: {
         execution_status: precondition ? 'rejected_before_execution' : readOnly ? 'failed' : 'unknown',
         verification_status: 'unverified', persistence_status: readOnly ? 'not_saved_or_not_applicable' : 'unverified', error: e.message,

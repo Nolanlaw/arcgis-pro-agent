@@ -70,22 +70,47 @@ internal static partial class ProTools
                 : definition.GetFields().Where(f => f.FieldType is not (FieldType.Geometry or FieldType.Blob or FieldType.Raster)).Take(50).ToArray();
             if (requested.Length > 50 || requested.Any(f => f.FieldType is FieldType.Geometry or FieldType.Blob or FieldType.Raster)) throw new ArgumentException("Choose up to 50 scalar fields");
             var oidField = definition.GetObjectIDField();
-            var q = new QueryFilter { WhereClause = Where(r, definition), SubFields = string.Join(",", requested.Select(f => f.Name).Append(oidField).Distinct()) };
+            var keyset = r.TryGetProperty("afterObjectId", out var after);
+            if (keyset && offset != 0) throw new ArgumentException("INVALID_REQUEST: Keyset pagination cannot use a nonzero offset");
+            var hasPredicate = r.TryGetProperty("predicate", out var predicate);
+            QueryFilter q = r.TryGetProperty("spatialFilter", out var spatial) ? SpatialFeatureFilter(spatial, fl) : new QueryFilter();
+            q.SubFields = string.Join(",", requested.Select(f => f.Name).Append(oidField).Distinct());
+            var legacy = Where(r, definition);
+            var conditions = new List<string>();
+            if (legacy.Length > 0) conditions.Add(legacy);
+            if (keyset || hasPredicate) {
+                using var store = table.GetDatastore();
+                var syntax = store.GetSQLSyntax();
+                if (hasPredicate) conditions.Add(PredicateSql(predicate, definition, syntax));
+                if (keyset) {
+                    var oid = QuoteField(syntax, oidField);
+                    if (AfterObjectId(after) is long previous) conditions.Add($"{oid} > {previous.ToString(CultureInfo.InvariantCulture)}");
+                    q.PostfixClause = $"ORDER BY {oid} ASC";
+                    q.RowCount = limit + 1;
+                }
+            }
+            q.WhereClause = string.Join(" AND ", conditions.Select(condition => "(" + condition + ")"));
             using var selection = B(r, "selectedOnly") ? fl.GetSelection() : null;
             using var cursor = selection != null ? selection.Search(q, false) : fl.Search(q);
             var rows = new List<object>(); var skipped = 0; var hasMore = false; var responseCharacters = 0;
+            long? last = keyset ? AfterObjectId(after) : null;
             while (cursor.MoveNext()) {
                 using var row = cursor.Current;
                 if (skipped++ < offset) continue;
+                var current = row.GetObjectID();
+                if (keyset && last is long prior && current <= prior)
+                    throw new InvalidOperationException("KEYSET_ORDER_UNAVAILABLE: Data source did not return unique ascending Object IDs");
                 if (rows.Count == limit) { hasMore = true; break; }
-                var item = new { objectId = row.GetObjectID().ToString(CultureInfo.InvariantCulture), attributes = requested.ToDictionary(f => f.Name, f => Value(row[f.Name])) };
+                var item = new { objectId = current.ToString(CultureInfo.InvariantCulture), attributes = requested.ToDictionary(f => f.Name, f => Value(row[f.Name])) };
                 var length = JsonSerializer.Serialize(item).Length;
                 if (responseCharacters + length > 4 * 1024 * 1024) {
                     if (rows.Count == 0) throw new InvalidOperationException("One row exceeds response budget; request fewer fields");
                     hasMore = true; break;
                 }
-                responseCharacters += length; rows.Add(item);
+                responseCharacters += length; rows.Add(item); last = current;
             }
+            if (keyset) return new { layerUri = fl.URI, rows, returned = rows.Count, limit, hasMore,
+                nextAfterObjectId = hasMore ? last?.ToString(CultureInfo.InvariantCulture) : null };
             return new { layerUri = fl.URI, rows, returned = rows.Count, offset, limit, hasMore, nextOffset = hasMore ? (int?)(offset + rows.Count) : null, note = "Pagination follows source cursor order; keep the source unchanged between pages." };
         }
         if (action == "select_features") {
@@ -157,7 +182,7 @@ internal static partial class ProTools
         Confirm(r);
         if (!Project.Current.IsEditingEnabled) throw new InvalidOperationException("Enable editing in Pro first");
         var changes = EditValues(r.GetProperty("values"), definition, action == "create_feature");
-        var operation = new EditOperation { Name = "MCP: " + action, SelectNewFeatures = false, SelectModifiedFeatures = false };
+        var operation = NewEditOperation(r, "MCP: " + action);
         if (action == "create_feature") {
             var geometry = GeometryEngine.Instance.ImportFromJson(JsonImportFlags.JsonImportDefaults, S(r, "geometryJson"));
             using var fc = fl.GetFeatureClass(); using var fd = fc.GetDefinition();
@@ -165,7 +190,7 @@ internal static partial class ProTools
             if (geometry.GeometryType != fd.GetShapeType()) throw new ArgumentException("Geometry type does not match feature class");
             if (!geometry.SpatialReference.IsEqual(fd.GetSpatialReference())) throw new ArgumentException("Geometry spatial reference must match the feature class; project explicitly first");
             operation.Create(fl, geometry, changes);
-            if (!operation.Execute()) throw new InvalidOperationException(operation.ErrorMessage);
+            ExecuteEditOperation(r, operation, fl);
             return new { created = true, saved = false, operation = operation.Name, note = "Use Pro Undo to revert this edit; query the layer to find the new Object ID." };
         }
         var ids = Ids(r); if (ids.Length is < 1 or > 100) throw new ArgumentException("Provide 1–100 Object IDs");
@@ -183,7 +208,7 @@ internal static partial class ProTools
             operation.Modify(fl, oid, changes);
         }
         if (JsonSerializer.Serialize(oldRows).Length > 4 * 1024 * 1024) throw new ArgumentException("Edit report exceeds response budget; reduce the batch or field count");
-        if (!operation.Execute()) throw new InvalidOperationException(operation.ErrorMessage);
+        ExecuteEditOperation(r, operation, fl);
         return new { modified = ids.Length, saved = false, operation = operation.Name, rows = oldRows, note = "Use Pro Undo to revert this edit before saving." };
     }
 

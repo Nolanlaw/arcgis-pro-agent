@@ -1,10 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ArcGIS defaultAssembly="ProConnector.dll" defaultNamespace="ProConnector" xmlns="http://schemas.esri.com/DADF/Registry">
-  <AddInInfo id="{969AD37B-DF15-46C7-ABF6-A4338D351C58}" version="0.9.0" desktopVersion="3.7.0">
+  <AddInInfo id="{969AD37B-DF15-46C7-ABF6-A4338D351C58}" version="2.0.0" desktopVersion="3.7.0">
     <Name>Local Pro Connector</Name><Description>Same-user local MCP bridge for ArcGIS Pro.</Description>
     <Author>Local development</Author><Company>Local</Company><Date>2026-11-01</Date><Subject>Framework</Subject>
   </AddInInfo>
   <modules><insertModule id="LocalProConnector_Module" className="ConnectorModule" autoLoad="true" caption="Local Pro Connector">
-    <controls><tool id="LocalProConnector_AgentSketchTool" className="AgentSketchTool" caption="Agent sketch" loadOnClick="true" /></controls>
+    <groups>
+      <group id="LocalProConnector_AgentCompanionGroup" caption="Local Pro Connector" appearsOnAddInTab="true" keytip="LC">
+        <button refID="LocalProConnector_ShowAgentCompanionButton" size="middle" />
+      </group>
+    </groups>
+    <controls>
+      <tool id="LocalProConnector_AgentSketchTool" className="AgentSketchTool" caption="Agent sketch" loadOnClick="true" keytip="SK" />
+      <button id="LocalProConnector_ShowAgentCompanionButton" className="ShowAgentCompanionButton" caption="Agent Companion" loadOnClick="true" keytip="AC">
+        <tooltip heading="Agent Companion">Review active work and pause agent writes.<disabledText /></tooltip>
+      </button>
+    </controls>
+    <dockPanes>
+      <dockPane id="LocalProConnector_AgentCompanionDockPane" caption="Agent Companion" className="AgentCompanionDockPaneViewModel" dock="group" dockWith="esri_core_contentsDockPane">
+        <content className="AgentCompanionDockPane" />
+      </dockPane>
+    </dockPanes>
   </insertModule></modules>
 </ArcGIS>

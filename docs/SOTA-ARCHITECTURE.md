@@ -46,8 +46,7 @@ MCP 客户端连接 `http://127.0.0.1:8787/mcp` 并在请求中发送 `Authoriza
 
 ## 外部验收
 
-1. 安装 .NET 10 SDK，编译 C# Add-in 并执行原生加载检查。
-2. 打开 Pro GUI，实测百图层工程、DockPane 接管、恢复和同字段人工修改。
-3. 在第二台独立机器完成安装与业务产物复读，按冻结覆盖矩阵关闭 A032。
+1. **已完成（本机 Pro 3.7）**：便携 `.NET 10.0.404` / `.NET 8.0.428` SDK 编译与 `.esriAddinX` 打包（0 警告 0 错误）、`UiaHelper` 双目标编译与 `--probe`、真实 ArcGIS Pro 3.7 GUI 百图层工程、4-Lane 零阻塞并发、`Agent Companion` WPF DockPane 暂停/接管/同字段冲突与 7 元素出版级出图三轮只读像素闭环验收（详表见 [BENCHMARK.md](BENCHMARK.md)）。
+2. **待外部环境补齐**：在第二台独立物理机完成冷装与业务产物复读以关闭 A032；在安装了 ArcGIS Pro 3.3–3.6（`.NET 8` 引用程序集）的环境验证 `ProTarget=net8` 原生加载；与开源竞品（Knight60 / muend）及人类专家做同场带 LLM Token 对照。
 
 Warm Pool 的恢复后首个请求采用 [BENCHMARK.md](BENCHMARK.md) 所载的原始门槛结果。

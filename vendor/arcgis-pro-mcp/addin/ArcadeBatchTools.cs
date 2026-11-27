@@ -73,22 +73,33 @@ internal static partial class ProTools
         var updates = request.GetProperty("updates").EnumerateArray().ToArray();
         var creates = request.TryGetProperty("creates", out var added) ? added.EnumerateArray().ToArray() : [];
         if (updates.Length + creates.Length is < 1 or > 100) throw new ArgumentException("Provide 1..100 edits in one batch");
-        var ids = new HashSet<long>();
-        var prepared = new List<(long Oid, Dictionary<string, object> Changes, Dictionary<string, object?> Before)>();
+        var pending = new Dictionary<long, (Dictionary<string, object> Changes, JsonElement Expected)>();
         foreach (var update in updates) {
             var oid = long.Parse(S(update, "objectId"), CultureInfo.InvariantCulture);
-            if (oid < 0 || !ids.Add(oid)) throw new ArgumentException("Object IDs must be unique nonnegative Int64 strings");
             var changes = EditValues(update.GetProperty("values"), definition);
             var expected = update.GetProperty("expectedValues");
             foreach (var field in changes.Keys) if (!expected.TryGetProperty(field, out _)) throw new ArgumentException("Each changed field requires an expected value: " + field);
-            using var cursor = layer.Search(new QueryFilter { ObjectIDs = [oid] });
-            if (!cursor.MoveNext()) throw new ArgumentException("Object ID not found in target layer: " + oid);
-            using var row = cursor.Current;
-            foreach (var value in expected.EnumerateObject()) {
-                var field = FindField(definition, value.Name);
-                if (!Matches(row[field.Name], value.Value)) throw new InvalidOperationException("Concurrent change or expected value mismatch: " + oid + "/" + field.Name);
+            if (oid < 0 || !pending.TryAdd(oid, (changes, expected))) throw new ArgumentException("Object IDs must be unique nonnegative Int64 strings");
+        }
+        var before = new Dictionary<long, Dictionary<string, object?>>();
+        if (pending.Count > 0) {
+            using var cursor = layer.Search(new QueryFilter { ObjectIDs = pending.Keys.ToArray() });
+            while (cursor.MoveNext()) {
+                using var row = cursor.Current;
+                var oid = row.GetObjectID();
+                var update = pending[oid];
+                foreach (var value in update.Expected.EnumerateObject()) {
+                    var field = FindField(definition, value.Name);
+                    if (!Matches(row[field.Name], value.Value)) {
+                        var detail = "Concurrent change or expected value mismatch: " + oid + "/" + field.Name;
+                        AgentCompanionState.RecordConflict(detail, layer.URI, null, Optional(request, "operationKey"));
+                        throw new InvalidOperationException(detail);
+                    }
+                }
+                before.Add(oid, update.Changes.Keys.ToDictionary(k => k, k => Value(row[k])));
             }
-            prepared.Add((oid, changes, changes.Keys.ToDictionary(k => k, k => Value(row[k]))));
+            if (before.Count != pending.Count) throw new ArgumentException("INVALID_REQUEST: Object ID not found in target layer: " +
+                pending.Keys.First(oid => !before.ContainsKey(oid)));
         }
         var newFeatures = new List<(Geometry Geometry, Dictionary<string, object> Values)>();
         using var featureClass = layer.GetFeatureClass();
@@ -101,20 +112,30 @@ internal static partial class ProTools
                 throw new ArgumentException("Create geometry must be nonempty and match target shape type and CRS");
             newFeatures.Add((geometry, values));
         }
-        var operation = new EditOperation { Name = "Agent: atomic feature batch", SelectNewFeatures = false, SelectModifiedFeatures = false };
-        foreach (var row in prepared) operation.Modify(layer, row.Oid, row.Changes);
+        var operation = NewEditOperation(request, "Agent: atomic feature batch");
+        foreach (var row in pending) operation.Modify(layer, row.Key, row.Value.Changes);
         var tokens = newFeatures.Select(row => operation.Create(layer, row.Geometry, row.Values)).ToArray();
-        if (!operation.Execute()) throw new InvalidOperationException(operation.ErrorMessage);
-        var rows = new List<object>(); var matched = true;
-        foreach (var row in prepared) {
-            using var cursor = layer.Search(new QueryFilter { ObjectIDs = [row.Oid] });
-            if (!cursor.MoveNext()) { matched = false; continue; }
-            using var actual = cursor.Current;
-            var after = row.Changes.Keys.ToDictionary(k => k, k => Value(actual[k]));
-            if (JsonSerializer.Serialize(after) != JsonSerializer.Serialize(row.Changes.ToDictionary(p => p.Key, p => Value(p.Value)))) matched = false;
-            rows.Add(new { objectId = row.Oid.ToString(CultureInfo.InvariantCulture), before = row.Before, after });
+        ExecuteEditOperation(request, operation, layer);
+        var expectedRows = pending.ToDictionary(row => row.Key, row => row.Value.Changes);
+        for (var i = 0; i < tokens.Length; i++)
+            if (tokens[i].ObjectID is long oid) expectedRows[oid] = newFeatures[i].Values;
+        var readback = new Dictionary<long, Dictionary<string, object?>>();
+        var matched = expectedRows.Count == pending.Count + tokens.Length;
+        if (expectedRows.Count > 0) {
+            using var cursor = layer.Search(new QueryFilter { ObjectIDs = expectedRows.Keys.ToArray() });
+            while (cursor.MoveNext()) {
+                using var actual = cursor.Current;
+                var oid = actual.GetObjectID();
+                var changes = expectedRows[oid];
+                var values = changes.Keys.ToDictionary(k => k, k => Value(actual[k]));
+                if (JsonSerializer.Serialize(values) != JsonSerializer.Serialize(changes.ToDictionary(p => p.Key, p => Value(p.Value)))) matched = false;
+                readback.Add(oid, values);
+            }
         }
-        return new { modified = prepared.Count, created = tokens.Select(t => t.ObjectID?.ToString(CultureInfo.InvariantCulture)).ToArray(),
+        matched &= readback.Count == expectedRows.Count;
+        var rows = pending.Keys.Where(readback.ContainsKey).Select(oid => new { objectId = oid.ToString(CultureInfo.InvariantCulture),
+            before = before[oid], after = readback[oid] }).ToArray();
+        return new { modified = pending.Count, created = tokens.Select(t => t.ObjectID?.ToString(CultureInfo.InvariantCulture)).ToArray(),
             saved = false, rows, readbackMatches = matched, verification_status = matched ? "passed" : "failed",
             operation = operation.Name, note = "One atomic edit; no other pending edits were saved or discarded. Use Pro Undo before explicitly saving." };
     }

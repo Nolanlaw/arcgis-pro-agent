@@ -3,8 +3,6 @@ using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
 using ArcGIS.Desktop.Framework.Contracts;
-using ArcGIS.Desktop.Framework.Threading.Tasks;
-using ArcGIS.Desktop.Mapping;
 
 namespace ProConnector;
 
@@ -12,12 +10,30 @@ internal class ConnectorModule : Module
 {
     private readonly CancellationTokenSource stop = new();
     private readonly SemaphoreSlim writers = new(1, 1);
+    private static readonly JsonSerializerOptions WireJson = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+    internal static char Lane(string action) => action switch {
+        "ping" or "cancel_operation" or "get_operation_events" or "get_gp_history" or "get_ui_result" or
+        "get_world_snapshot" or "dockpane_status" or "dockpane_control" => 'C',
+        "inspect_context" or "get_map" or "list_maps" or "list_layouts" or "list_tables" or "list_layout_elements" or
+        "get_fields" or "get_selection" or "get_layer_source" or "get_raster_info" or "get_camera" or "get_cim" or
+        "get_renderer" or "get_project_state" or "query_features" or "query_geometry" or "diagnose_locks" or
+        "get_snapping" or "get_sketch" or "evaluate_arcade" or "list_geoprocessing_tools" or "parcel_read" or
+        "animation_read" or "knowledge_read" or "knowledge_query" or "exploration_list" or "surface_line_of_sight" or
+        "voxel_read" => 'R',
+        "run_gp_generic" or "run_geoprocessing" => 'G',
+        _ => 'E'
+    };
     protected override bool Initialize()
     {
+        WorldStateTracker.Start();
         _ = Task.Run(Serve);
         return true;
     }
-    protected override void Uninitialize() => stop.Cancel();
+    protected override void Uninitialize()
+    {
+        stop.Cancel();
+        WorldStateTracker.Stop();
+    }
 
     private async Task Serve()
     {
@@ -28,7 +44,8 @@ internal class ConnectorModule : Module
                 var pipe = new NamedPipeServerStream($"CodexArcGISPro-{Environment.ProcessId}",
                     PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte,
                     PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-                await pipe.WaitForConnectionAsync(stop.Token);
+                try { await pipe.WaitForConnectionAsync(stop.Token); }
+                catch { pipe.Dispose(); throw; }
                 _ = Handle(pipe);
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
@@ -60,21 +77,29 @@ internal class ConnectorModule : Module
                     var root = request.RootElement.Clone();
                     var action = ProTools.S(root, "action");
                     ProTools.GuardHandshake(root);
-                    if (action == "cancel_operation") {
-                        var requested = ProTools.Cancellations.TryGetValue(ProTools.S(root, "operationKey"), out var cancellation);
-                        if (requested) cancellation!.Cancel();
-                        response = new { cancelRequested = requested, cancelled = false };
-                    } else if (action is "ping" or "get_operation_events" or "get_gp_history" or "get_ui_result") response = await ProTools.ExecuteAsync(root);
+                    var lane = Lane(action);
+                    if (lane == 'C') response = ProTools.ExecuteControl(root, action);
+                    else if (lane == 'R') response = await ProTools.ExecuteAsync(root);
+                    else if (lane == 'G') response = await ProTools.RunGpAsync(root, action, writers, stop.Token);
                     else {
                         await writers.WaitAsync(stop.Token);
-                        try { response = await ProTools.ExecuteAsync(root); } finally { writers.Release(); }
+                        try {
+                            AgentCompanionState.ThrowIfPaused();
+                            using var activity = AgentCompanionState.Track(root, "E");
+                            response = await ProTools.ExecuteAsync(root);
+                            activity.Complete();
+                        } finally { writers.Release(); }
                     }
-                    var result = System.Text.Json.Nodes.JsonNode.Parse(JsonSerializer.Serialize(response))!.AsObject();
-                    result["_bridge"] = new System.Text.Json.Nodes.JsonObject { ["protocol"] = "arcgis-pro-agent/v1", ["instanceHandle"] = ProTools.InstanceHandle,
+                    var result = JsonSerializer.SerializeToNode(response, WireJson)!.AsObject();
+                    result["_bridge"] = new System.Text.Json.Nodes.JsonObject { ["protocol"] = ProTools.RequestProtocol(root), ["instanceHandle"] = ProTools.InstanceHandle,
                         ["requestId"] = root.TryGetProperty("requestId", out var id) ? id.GetString() : null };
                     response = result;
                 }
-                catch (Exception ex) { response = new { error = ex.Message }; }
+                catch (Exception ex) {
+                    var prefix = ex.Message.Split(':', 2)[0];
+                    var code = prefix.Length is > 2 and < 64 && prefix.All(ch => ch is >= 'A' and <= 'Z' or '_') ? prefix : null;
+                    response = new { error = ex.Message, code };
+                }
                 await writer.WriteLineAsync(JsonSerializer.Serialize(response));
         } catch (Exception ex) { System.Diagnostics.Trace.WriteLine($"ProConnector: {ex.Message}"); }
     }

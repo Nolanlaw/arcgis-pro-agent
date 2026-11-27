@@ -92,7 +92,7 @@ internal static partial class ProTools
                 throw new ArgumentException("INVALID_REQUEST: Split and reshape require a polyline cut");
             if(mode=="reshape"&&ids.Length!=1)throw new ArgumentException("INVALID_REQUEST: Reshape requires one target");
         }
-        var operation=new EditOperation{Name="Agent: "+mode+" geometry",SelectNewFeatures=false,SelectModifiedFeatures=false};
+        var operation = NewEditOperation(r, "Agent: " + mode + " geometry");
         switch(mode) {
             case "modify":operation.Modify(layer,ids[0],geometry!);break;
             case "delete":operation.Delete(layer,ids);break;
@@ -123,7 +123,7 @@ internal static partial class ProTools
             default:throw new ArgumentException("INVALID_REQUEST: Unknown geometry operation");
         }
         var countBefore=table.GetCount();
-        if(!operation.Execute())throw new InvalidOperationException(operation.ErrorMessage);
+        ExecuteEditOperation(r, operation, layer);
         var after=new List<object>();
         using(var cursor=layer.Search(new QueryFilter{ObjectIDs=ids})) {
             while(cursor.MoveNext()){using var feature=(Feature)cursor.Current;after.Add(GeometrySummary(feature));}
