@@ -1,82 +1,206 @@
+<div align="center">
+
 # ArcGIS Pro Agent
 
-把 ArcGIS Pro 接入支持 MCP 的本地 Agent，用自然语言查看工程、运行地理处理工具和完成钻孔工作流。
+**A transactional, sandboxed, four-lane spatial agent platform for ArcGIS Pro (`MCP 2026-07-28`)**
 
-[下载安装包](https://github.com/Nolanlaw/arcgis-pro-agent/releases/latest) · [使用手册](distribution/README.md) · [构建与测试](BUILD.md)
+[![Visibility: Private Preview](https://img.shields.io/badge/Visibility-Private%20Preview-slate?style=flat-square)](#license--notices)
+[![License: All Rights Reserved](https://img.shields.io/badge/License-All%20Rights%20Reserved-critical?style=flat-square)](LICENSE)
+[![ArcGIS Pro 3.7 Verified](https://img.shields.io/badge/ArcGIS%20Pro-3.7%20Verified-0079C1?style=flat-square)](docs/BENCHMARK.md)
+[![MCP 2026-07-28](https://img.shields.io/badge/MCP-2026--07--28-6E56CF?style=flat-square)](docs/SOTA-ARCHITECTURE.md)
+[![Tests: 223 Node + 87 Python](https://img.shields.io/badge/Tests-223%20Node%20%2B%2087%20Python-2EA043?style=flat-square)](docs/BENCHMARK.md)
 
-当前版本为 **0.9.1**，适用于 Windows x64 和已授权的 ArcGIS Pro 3.7。包含窗口交互修复、钻孔与地质业务配方、影像分类、SBAS/LOS 形变、无人机 DSM 和测深 BIS。实际运行范围见 [验证记录](VALIDATION.md) 和 [126 项检查清单](docs/coverage-current.json)。
+**English** | [简体中文](README.zh-CN.md)
 
-0.9.1 将数据库查询图层、PostGIS 空间 SQL 和 PRB 核心交换配方合入完整安装包，代表性验收为 **106/126**。用法见 [本机业务配方](examples/local-workflows/README.md)。原生插件与窗口客户端沿用已验收的 0.9.0 构建。
+[Why This](#-why-this-vs-naive-arcgis-mcp-wrappers) · [Benchmarks](#-verified-benchmarks-arcgis-pro-37) · [Architecture](#-architecture) · [Quickstart](#-quickstart-7-hosts) · [Capabilities](#-capability-matrix) · [Docs](#-documentation)
 
-[常用扩展示例](examples/extensions/README.md)提供 Data Reviewer、LocateXT、线性参考、Publisher 和 USGS GeMS 的可复用入口，使用同一个 MCP 连接。各项实际验收范围在示例说明中列明。
+</div>
 
-## 功能
+> **Private Repository Notice:** This repository is currently private and **not publicly released**. All original code is copyright-reserved ([LICENSE](LICENSE)); bundled open-source components retain their respective upstream licenses ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
-- 查看当前工程、地图、图层和未保存的修改。
-- 在执行中读取 GP 阶段、消息和进度，关联 Pro 中的真实历史记录。
-- 计算 Arcade 表达式，按每行不同数值进行一次事务批改。
-- 对输入副本检查拓扑、添加属性约束，分块读取栅格统计。
-- 生成可编辑的 ModelBuilder `.atbx` 模型，连接分支、收集值、有限循环、条件和子模型，再通过 ArcPy 执行。
-- 向后台 GP 传入多值参数、ValueTable、FieldMappings、坐标系和几何，取得标量及多个输出。
-- 读写点、多点、线和面草图；操作前核对当前工具和草图内容。
-- 新建地图、三维场景和布局，添加地图框、文字和图例，修改地图与布局 CIM。
-- 读回当前几何，执行修改、分割、重塑、合并和删除；临时捕捉设置可读回并恢复。
-- 执行带分支、多输入和栅格中间结果的 GP 工作流，保留每一步结果及失败现场。
-- 通过 UI Automation 操作原生面板；对没有标准控件的区域，可读取指定窗口图像并提交受检查的鼠标或键盘输入。
-- 导入 CSV 或多表 XLSX 钻孔数据，检查字段、孔号、测斜和区间。
-- 生成带 Z/M 的钻孔轨迹和区间几何，沿直线或曲折测线生成剖面，按布局模板批量导出 PDF、PNG 和图册。
-- 根据接触点、方向观测及明确的断层和地层关系，生成多套地层、不整合与褶皱模型。
-- 按地形裁切模型，导出体素、OBJ、multipatch、分类体积表，以及带刻度的剖面图册。
-- 发现本机 ArcPy 工具、Pro 命令和自定义工具箱；通过后台 GP、当前工程接口或审查过的 Python 完成处理。
+---
 
-## 安装
+## What It Is
 
-需要 Windows x64、已授权的 ArcGIS Pro 3.7（包含 ArcPy）和支持本地 stdio MCP 的 Agent。当前版本已使用 Codex 验证。
+**ArcGIS Pro Agent** turns ArcGIS Pro into a **production-grade, verifiable spatial operating surface** for AI agents (Antigravity, Claude Code, Claude Desktop, Codex, Cursor, VS Code Copilot, Windsurf).
 
-1. 从 [v0.9.1](https://github.com/Nolanlaw/arcgis-pro-agent/releases/tag/v0.9.1) 下载 `ArcGIS-Pro-Agent-0.9.1-win-x64.zip`，完整解压到可写目录。当前仓库为私有仓库，需要先接受访问邀请并登录 GitHub。
-2. 保存并关闭 ArcGIS Pro，双击解压目录中的 **安装.cmd**。
-3. 重新打开 Pro 和 Agent，双击 **诊断.cmd**。看到 `CONNECTED` 表示已发现兼容的 Pro 插件。
-4. 在 Agent 中先试着查看当前工程。
+Instead of wrapping `arcpy` in an unsafe `exec()` bridge or blocking the Pro UI on every tool call, it combines:
+- **SQLite WAL durable job orchestration** with persistent `outcome_unknown` quarantine locks (never silently replays an uncertain write after crash/timeout);
+- **4-Lane C# Pro Add-in (`v2.0.0`)** separating lock-free control, event-driven cached reads, non-blocking `GPThread` geoprocessing, and atomic writes;
+- **Native WPF `Agent Companion` DockPane** inside ArcGIS Pro for live supervision, one-click human pause takeover, and same-field `CIM_CONFLICT` interception;
+- **Split-privilege CaMeL CodeAct sandbox** (separate stdlib-only compute process with zero ArcPy/socket/credentials + explicit & implicit taint tracking);
+- **Warm ArcPy worker pool** with Win32 Job Objects, **bilingual FTS5 search** over 2,028 GP tools, **CartoCritic** deterministic/visual QA, native editable **`.atbx` ModelBuilder** & **RFT raster fusion**, **Portal/Branch Versioning**, **DuckDB/GeoParquet**, and **OpenTelemetry** redacted diagnostics.
 
-安装器会检测 Pro 和 ArcPy，并尝试为已安装的 Codex CLI 添加 MCP 连接。其他 MCP 宿主的配置方式见[使用手册](distribution/README.md)。ArcGIS Pro、许可和模型账号需要自行准备。
+---
 
-## 使用示例
+## Why This vs. Naive ArcGIS MCP Wrappers
 
-安装完成后，可以在 Agent 中这样说：
+| Real-World GIS Agent Failure Mode | Typical ArcPy / Add-in MCP Wrappers | ArcGIS Pro Agent |
+| :--- | :--- | :--- |
+| **Head-of-line UI & read blocking** | Single bridge lock stalls every read until a long GP finishes | **4-Lane C# Add-in**: Lane C/R bypasses `GPThread`; 5/5 live reads finish in **4–175 ms** during a 3 s GP |
+| **100-layer project context latency** | Full CIM JSON dump on every turn + false `STALE_CONTEXT` | **14 Pro SDK events → lock-free `WorldSnapshot`** & resource-level ETags: **293.85 ms → 3.39 ms (-98.85%)**, 0 false stale on unrelated layers |
+| **Crash / timeout double-write corruption** | Retries blind writes after pipe timeout or restart | **Single-Tx SQLite WAL + persistent Quarantine Lock** blocks overlapping writes until `reconcile_outcome` |
+| **Prompt injection via attribute text** | Bare `execute_arcpy_code` with full OS/network/DB creds | **Split-privilege CaMeL CodeAct**: hermetic compute process + Windows Job Object + data/control taint (**18/18 blocked, 0/3 false rejects**) |
+| **GP hallucination & `000464` infinite loops** | Flat 100+ tool dump, positional args, blind retries | **Bilingual FTS5 hybrid search (98/100 Top-5)** + named GP compiler + `diagnose_locks` + root-cause circuit breaker |
+| **Silent bad maps / blank exports** | Exit code `0` reported as success despite overlapping labels/bad scale | **Deterministic CartoCritic (0/20 FP, 0/20 FN)** + independent GeoPDF/pixel audit + `patch_cim` RFC 6902 atomic diffs |
+| **Human edits overwritten by agent** | Whole-tree `set_cim` clobbers concurrent Pro edits | **Native WPF DockPane pause gate (`HUMAN_PAUSED_IN_DOCKPANE`)** + atomic field comparison (`CIM_CONFLICT`) |
 
-> 列出当前工程中的地图和图层，告诉我是否有未保存的修改，先不要更改数据。
+---
 
-> 检查这份孔口表和测斜表，确认坐标系和单位后，生成钻孔轨迹。
+## Verified Benchmarks (ArcGIS Pro 3.7)
 
-> 按工程中的布局模板，为指定钻孔导出单页 PDF 和图册。
+All numbers below are **measured on the same Windows x64 host with licensed ArcGIS Pro 3.7 (ArcInfo)** against the fixed `v0.9.1` tag (`5925442`). Full methodology, raw receipts, and reproduction commands live in [docs/BENCHMARK.md](docs/BENCHMARK.md).
 
-也可以双击 **运行合成示例.cmd**，用包内合成数据体验导入、轨迹生成和出图。
+| Benchmark | `v0.9.1` Baseline | Current (`v2` Branch) | Measured Gain / Evidence |
+| :--- | ---: | ---: | :--- |
+| **Warm ArcPy Pool (10 sequential calls)** | 325.65 s | **20.86 s** | **-93.59% total time** (steady-state P50 `479 ms`, 0 orphan PIDs) |
+| **10-Step Spatial Workflow (End-to-End)** | 30 rounds · 200.89 s · 69.3 KB resp | **1 round · 7.23 s · 13.0 KB resp** | **27.8× faster**, **-81.2% response payload**, independent ArcPy readback matched |
+| **Single Read (`GetCount`) / Short Write** | 3 rounds · 54.99 s / 12.66 s | **1 round · 0.56 s / 0.97 s** | Tier 0 `read_capability` & Tier 1 `execute_operation(waitMs)` |
+| **100-Layer Live Pro GUI Context** | 293.85 ms (88.2 KB full CIM) | **3.39 ms median** (P95 9.52 ms) | **-98.85% latency** via event-driven cached context; Lane C snapshot `13.22 ms` |
+| **Live Pro 4-Lane Concurrency** | Blocked until GP finishes | **5/5 reads finished pre-GP** | During 2,998.5 ms `CreateFishnet` (6,400 polys): `ping` 7.8 ms, snapshot 12.8 ms, `query_features` 174.8 ms |
+| **Bilingual Tool Recall (100 fixed queries)** | 0 / 100 | **98 / 100 Top-5** | `zh` 34/34, `en` 32/33, `mixed` 32/33 across 2,028 installed Pro GP tools |
+| **CaMeL Sandbox / CartoCritic / DST / MR** | — | **18/18 · 0/20 FP · 41/41 · 6/6** | 0/3 false rejects; 0/20 misses; 30 DST seeds with 0 silent corruptions; MR1–MR6 pass |
+| **60,023-Row GeoParquet Pre-Filter (DuckDB)** | — | **35.9 ms** | Column-pruned bbox scan + FileGDB XYZ round-trip verified in Pro 3.7 |
+| **Live Pro 7-Element Atlas & Visual Audit** | — | **GeoPDF 3.77 MB · `PASS_WITH_MINOR_NOTES`** | 4 embedded subset fonts (`SimSun`, `SegoeUI*`, `CourierNew`) + GeoPDF + OCG layers; 3-round independent pixel audit |
 
-处理任务时的工具调用顺序见 [Agent 使用说明](AGENT_GUIDE.md)。
+> **Honest Scope:** Items not yet externally measured are explicitly tracked as `NOT_MEASURED_YET` in [docs/BENCHMARK.md](docs/BENCHMARK.md): second physical machine cold install (`A032`), `ProTarget=net8` linking against Pro 3.3–3.6 assemblies, and head-to-head LLM-token / human-expert trials against Knight60 & muend.
 
-## 工作方式
+---
 
-```text
-Agent → MCP 服务 → ArcGIS Pro 插件 / ArcPy
+## Architecture
+
+```mermaid
+flowchart TB
+    Hosts["7 MCP Hosts (Antigravity / Claude / Codex / Cursor / VS Code / Windsurf)"]
+    Dock["ArcGIS Pro Native WPF Agent Companion DockPane"]
+
+    subgraph MCP["Protocol & Observability Layer (MCP 2026-07-28)"]
+        GW["Stdio MCP & Managed Streamable HTTP Gateway"]
+        OTel["W3C Trace Context + OTel SQLite + Redacted Diagnostics Bundle"]
+    end
+
+    subgraph Kernel["GeoOS Microkernel (Node 24 + SQLite WAL)"]
+        Reg["CapabilityRegistry + Bilingual FTS5 Search + Named GP Compiler"]
+        Tx["Single-Tx JournalStore + Persistent Quarantine Locks + Saga Restore"]
+        Guard["Mount ACL + 3-Tier Evidence + Spatial EXPLAIN + Root-Cause Circuit"]
+        QA["CartoCritic (CVD/OKLab/WCAG) + Semantic CIM Diff + Project Drift"]
+    end
+
+    subgraph Backends["Isolated Execution Backends"]
+        Addin["C# Pro Add-in v2 (4-Lane C/R/G/E + 14 SDK Events + patch_cim)"]
+        Pool["Warm ArcPy Pool (Win32 Job Objects + Per-Task Scratch Isolation)"]
+        CaMeL["CaMeL CodeAct Sandbox (Hermetic Stdlib Process + Taint Proxy)"]
+        Cloud["Portal / Branch Versioning + DuckDB / GeoParquet Coprocessor"]
+        UIA["Isolated UIA / WGC Helper (.NET 10 / .NET 8 Dual-Target)"]
+    end
+
+    Hosts <--> GW
+    GW <--> Kernel
+    Kernel <--> OTel
+    Kernel <--> Backends
+    Dock <--> Addin
 ```
 
-插件负责与当前 Pro 工程交互，ArcPy 负责数据处理和制图任务。常规数据处理和工程编辑通过 API 完成。缺少程序接口的面板可使用包内 UI Automation；需要输入焦点时会占用本机界面。
+---
 
-程序以当前 Windows 用户的权限运行。处理真实资料前，请核对工程、坐标系、单位和输出目录，并保留 Agent 的工具确认。
+## Quickstart (7 Hosts)
 
-当前验收覆盖具体流程，见 [能力与限制](CAPABILITIES.md) 和 [验证记录](VALIDATION.md)。本项目未逐项验证 ArcGIS 的全部工具、所有向导和第三方插件。
+### Prerequisites
+- **OS:** Windows x64
+- **GIS:** Licensed ArcGIS Pro 3.7 (`E:/ArcGIS/Pro37` or standard install path, including `arcgispro-py3`)
+- **Runtime:** Node.js `>= 24`
+- **Optional (rebuilding C# Add-in / UIA):** `.NET 10 SDK` (and `.NET 8 SDK` for dual-target UIA)
 
-## 开发
-
-源码开发使用 Node.js 24 和 npm：
-
+### 1. Install dependencies & configure local paths
 ```powershell
 npm ci
-npm run test:unit
+```
+Create a local untracked `config.local.json` in the repo root (never commit):
+```json
+{
+  "node": "C:/Program Files/nodejs/node.exe",
+  "proPython": "C:/Program Files/ArcGIS/Pro/bin/Python/envs/arcgispro-py3/python.exe"
+}
 ```
 
-`npm test` 还包含需要本机配置的 MCP 集成测试。构建插件、运行完整测试和重新打包的步骤见 [BUILD.md](BUILD.md)；已完成的验证范围见 [VALIDATION.md](VALIDATION.md)。
+### 2. Generate ready-to-paste MCP config for any of 7 hosts
+```powershell
+# Preview config for one host (codex | claude-code | claude-desktop | cursor | antigravity | vscode-copilot | windsurf)
+node scripts/setup-hosts.mjs --host codex --dry-run `
+  --state-dir "D:/ArcGIS-Agent/state" `
+  --workspace-root "D:/GIS-Projects/demo"
 
-## 许可与来源
+# Or print all 7 host snippets at once
+node scripts/setup-hosts.mjs --dry-run
+```
 
-许可文件见 [LICENSE](LICENSE)，第三方组件和归属见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。本项目是独立集成项目，与 Esri 官方产品无隶属关系。
+<details>
+<summary>Optional: Rebuild the C# Pro Add-in (.esriAddinX) or run the Managed Streamable HTTP Gateway</summary>
+
+```powershell
+# Build & verify Pro 3.7 Add-in ZIP (Config.daml + Install/ProConnector.dll only, 0 PDBs, 0 Esri DLLs)
+node scripts/build-addin.mjs --pro-root "C:/Program Files/ArcGIS/Pro" --output "work/addin-build/LocalProConnector.esriAddinX"
+
+# Optional managed Streamable HTTP gateway (127.0.0.1 loopback by default, Bearer auth + Host/Origin checks)
+node src/daemon.mjs
+$env:ARCGIS_PRO_AGENT_HTTP_TOKEN = "<your-high-entropy-token>"
+node src/http_gateway.mjs --port 8787
+```
+
+</details>
+
+### 3. Example Prompts
+> *"Inspect the active 100-layer project using the cached snapshot, diagnose any `.gdb` schema locks on `Parcels`, and don't mutate anything yet."*
+>
+> *"Run a 10-step buffer/clip/dissolve workflow in one `execute_gis_code` call, verify output geometry and counts, and export an A4 GeoPDF layout with embedded fonts, filtered legend, and metric scale bar."*
+>
+> *"Open the Agent Companion DockPane, publish our editing plan, and pause if I take over symbol adjustments in Pro."*
+
+---
+
+## Capability Matrix
+
+| Domain | Highlights |
+| :--- | :--- |
+| **Live Pro SDK & Co-Authoring** | 4-Lane C/R/G/E dispatch, 14-event `WorldSnapshot`, recursive predicate + `SpatialQueryFilter` + Keyset pagination, single-cursor batch edits, `EditOperation.CreateChainedOperation()`, RFC 6902 `patch_cim`, `diagnose_locks`, native WPF `Agent Companion` DockPane |
+| **Cartography & Visual QA** | Declarative cartography DSL, 7+ layout element factories (map frame `cameraExtent`, filtered legend `layerUris`, metric scale bar, north arrow, table frame, dynamic `<dyn>` text, picture), GeoPDF/PNG/SVG/JPEG/TIFF export, Machado CVD / OKLab / WCAG CartoCritic |
+| **Geoprocessing & CodeAct** | Full 2,028 installed Pro GP catalog, bilingual FTS5 hybrid search, named GP parameter compiler, split-privilege CaMeL CodeAct sandbox, Warm ArcPy pool with Win32 Job Objects, `EXPLAIN` disk/pixel envelope guards |
+| **Models & Raster Pipelines** | Native editable ModelBuilder `.atbx` (including multivalue `Intersect` & `MosaicToNewRaster` verified by reopen + `ImportToolbox`), zero-disk `.rft.json` Raster Function Template fusion |
+| **Enterprise & Cloud-Native GIS** | Offline Portal `.sddraft`/`.sd` staging (`arcpy.sharing`), Branch Versioning conflict state machine, DuckDB/GeoParquet bbox/column-pruned coprocessor, STAC imagery & PostGIS query-layer flagship recipes |
+| **Geoscience, 3D & UI Fallback** | Borehole trajectories (Z/M), section atlases, LoopStructural 3D geological models, voxels, 3D exploratory analysis, animations, parcel fabric, local knowledge graphs (openCypher), isolated UIA/WGC fallback |
+
+---
+
+## Testing & Verification
+
+```powershell
+# Run full Node suite (223 tests; --test-concurrency=4 avoids ArcPy single-use license contention)
+node --test --test-concurrency=4 tests/*.test.mjs
+
+# Run full Python suite against Pro 3.7 native ArcPy (87 tests)
+$env:ARCGIS_REQUIRE_NATIVE = "1"
+& "C:/Program Files/ArcGIS/Pro/bin/Python/envs/arcgispro-py3/python.exe" -m unittest discover -s tests -p "test_*.py"
+
+# Reproduce head-to-head benchmark (add --software-only without Pro license)
+node scripts/bench/arcgis_agent_bench.mjs
+
+# Reproduce live ArcGIS Pro 3.7 GUI 100-layer + DockPane + GeoPDF E2E
+node scripts/bench/live_pro_gui_e2e.mjs
+```
+
+---
+
+## Documentation
+
+- [SOTA Architecture & Telemetry Guide](docs/SOTA-ARCHITECTURE.md) — OTel tracing, diagnostics redaction, 7-host setup, HTTP gateway
+- [Benchmark Report](docs/BENCHMARK.md) — Head-to-head numbers, live Pro GUI receipts, explicit `NOT_MEASURED_YET` scope
+- [Master Architecture RFC (v2.1)](docs/RFC-v2.1-SOTA-Master-Plan.md) — Systems/STPA/FMEA analysis & design decisions
+- [Capabilities & Limits](CAPABILITIES.md) · [Validation Record](VALIDATION.md) · [Build & Packaging](BUILD.md) · [Agent Usage Guide](AGENT_GUIDE.md)
+
+---
+
+## License & Notices
+
+- **Original Code:** Proprietary — **All Rights Reserved** ([LICENSE](LICENSE)). Private repository; not authorized for public redistribution or commercial hosting without written consent.
+- **Third-Party Open-Source Notices:** Preserved in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and each component's directory (`vendor/arcgis-pro-mcp/LICENSE`, `src/modelbuilder_reuse/LICENSE`, `vendor/wgcsharp/LICENSE`, `vendor/python-ags4-component`, `vendor/lasio-component`).
+- **Affiliation Disclaimer:** Independent integration project; not affiliated with or endorsed by Esri. Users must independently hold valid ArcGIS Pro and extension licenses.

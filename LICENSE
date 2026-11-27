@@ -1,21 +1,43 @@
-MIT License
+Proprietary Software License — All Rights Reserved
 
-Copyright (c) 2026 joshisman0925
+Copyright (c) 2026 Nolanlaw. All rights reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+This repository and its original source code, architecture, specifications,
+benchmarks, tests, scripts, and documentation (collectively, the "Software")
+are private and proprietary. No license or right is granted to any third party.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+Without prior express written permission from the copyright holder, you may not:
+  1. Copy, reproduce, publish, redistribute, or sublicense any part of the
+     Software, in source or compiled form;
+  2. Modify, adapt, translate, or create derivative works based on the Software;
+  3. Deploy, host, or make the Software available as a commercial product,
+     managed service, or SaaS offering.
 
+Permitted internal use is limited strictly to the copyright holder and
+explicitly authorized collaborators granted access to this private repository.
+
+-------------------------------------------------------------------------------
+Third-Party Open-Source Components
+-------------------------------------------------------------------------------
+This repository incorporates or adapts third-party open-source components
+(including, without limitation, MIT-licensed code under `vendor/arcgis-pro-mcp`,
+`vendor/wgcsharp`, and `vendor/lasio-component`; Apache-2.0-licensed code under
+`src/modelbuilder_reuse`; and LGPL-3.0-licensed code under
+`vendor/python-ags4-component`). Each third-party component remains governed by
+its own license terms and copyright notices, preserved in its respective
+directory and summarized in `THIRD_PARTY_NOTICES.md`. Nothing in this notice
+restricts or overrides rights granted by those upstream licenses with respect to
+their original unmodified or upstream-licensed portions.
+
+-------------------------------------------------------------------------------
+Disclaimer & Trademark Notice
+-------------------------------------------------------------------------------
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT.
+
+This is an independent integration project and is not affiliated with, endorsed
+by, or sponsored by Esri. ArcGIS, ArcGIS Pro, ArcPy, and ModelBuilder are
+trademarks or registered trademarks of Environmental Systems Research Institute,
+Inc. (Esri). Users must independently hold valid licenses for ArcGIS Pro and any
+required Esri extensions.

@@ -6,7 +6,7 @@
 
 - 上游：[joshisman0925/arcgis-pro-mcp](https://github.com/joshisman0925/arcgis-pro-mcp)
 - 固定提交：`62806cb347a379ce4efb45ea6d47e3d8382855fa`
-- MIT 版权与许可全文保留在 LICENSE 和 vendor/arcgis-pro-mcp/LICENSE。
+- MIT 版权与许可全文保留在 `vendor/arcgis-pro-mcp/LICENSE`（打包分发时保留在 `licenses/arcgis-pro-mcp-LICENSE.txt`）；本仓库其余原创代码受根目录 `LICENSE`（All Rights Reserved）保护。
 - 实际复用：Node 桥、工具定义、MCP facade、C# Named Pipe 插件与 SDK 操作。
 - 本地适配：Pro 3.7/.NET 10、实例与上下文检查、取消、CIM/通用 GP、持久化作业、ArcPy 工作流、安装器、诊断和核验入口。
 
