@@ -4,8 +4,8 @@
 
 **A transactional, sandboxed, four-lane spatial agent platform for ArcGIS Pro (`MCP 2026-07-28`)**
 
-[![Visibility: Private Preview](https://img.shields.io/badge/Visibility-Private%20Preview-slate?style=flat-square)](#license--notices)
-[![License: All Rights Reserved](https://img.shields.io/badge/License-All%20Rights%20Reserved-critical?style=flat-square)](LICENSE)
+[![Public preview](https://img.shields.io/badge/Status-Public%20Preview-64748b?style=flat-square)](#license--notices)
+[![Apache License 2.0](https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square)](LICENSE)
 [![ArcGIS Pro 3.7 Verified](https://img.shields.io/badge/ArcGIS%20Pro-3.7%20Verified-0079C1?style=flat-square)](docs/BENCHMARK.md)
 [![MCP 2026-07-28](https://img.shields.io/badge/MCP-2026--07--28-6E56CF?style=flat-square)](docs/SOTA-ARCHITECTURE.md)
 [![Tests: 223 Node + 87 Python](https://img.shields.io/badge/Tests-223%20Node%20%2B%2087%20Python-2EA043?style=flat-square)](docs/BENCHMARK.md)
@@ -16,7 +16,7 @@
 
 </div>
 
-> **Private Repository Notice:** This repository is currently private and **not publicly released**. All original code is copyright-reserved ([LICENSE](LICENSE)); bundled open-source components retain their respective upstream licenses ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+> This project uses the [Apache License 2.0](LICENSE). [Third-party components](THIRD_PARTY_NOTICES.md) and files with separate license notices retain their own terms. ArcGIS Pro and its extensions require separate licenses.
 
 ---
 
@@ -123,8 +123,8 @@ What `install-from-source.mjs` automates end-to-end (use `--dry-run` first to pr
 5. Generates ready-to-merge MCP config snippets under `state/host-configs/`.
 
 ### Option B — Full Offline Release ZIP (Zero Node / Zero .NET SDK Required)
-For authorized private-repo collaborators who want everything bundled (including private Node 24 LTS runtime, prebuilt `v2.0.0` Add-in, UIA helper, and `LoopStructural 1.9.0` 3D geology `python_libs`):
-1. Download the private Release archive `ArcGIS-Pro-Agent-2.0.0-preview-win-x64.zip` and extract to a writable directory;
+The offline bundle includes Node 24 LTS, the prebuilt `v2.0.0` add-in, the UIA helper and the `LoopStructural 1.9.0` geology libraries. Check the license included with the release you download.
+1. Download `ArcGIS-Pro-Agent-2.0.0-preview-win-x64.zip` from [Releases](https://github.com/Nolanlaw/arcgis-pro-agent/releases) and extract to a writable directory;
 2. Save and close ArcGIS Pro, then double-click **`安装.cmd`**;
 3. Reopen ArcGIS Pro and run **`诊断.cmd`** (`CONNECTED` confirms the live `v2.0.0` bridge).
 
@@ -198,6 +198,6 @@ node scripts/bench/live_pro_gui_e2e.mjs
 
 ## License & Notices
 
-- **Original Code:** Proprietary — **All Rights Reserved** ([LICENSE](LICENSE)). Private repository; not authorized for public redistribution or commercial hosting without written consent.
+- Copyright (c) 2026 Nolanlaw. The [Apache License 2.0](LICENSE) covers original code and documentation unless a file specifies different terms.
 - **Third-Party Open-Source Notices:** Preserved in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and each component's directory (`vendor/arcgis-pro-mcp/LICENSE`, `src/modelbuilder_reuse/LICENSE`, `vendor/wgcsharp/LICENSE`, `vendor/python-ags4-component`, `vendor/lasio-component`).
 - **Affiliation Disclaimer:** Independent integration project; not affiliated with or endorsed by Esri. Users must independently hold valid ArcGIS Pro and extension licenses.

@@ -4,8 +4,8 @@
 
 **面向 ArcGIS Pro 的事务级、分权沙箱、四车道并发空间智能体平台（`MCP 2026-07-28`）**
 
-[![状态: 私有预览](https://img.shields.io/badge/状态-私有预览-slate?style=flat-square)](#许可与声明)
-[![协议: All Rights Reserved](https://img.shields.io/badge/协议-All%20Rights%20Reserved-critical?style=flat-square)](LICENSE)
+[![公开预览](https://img.shields.io/badge/Status-Public%20Preview-64748b?style=flat-square)](#许可与声明)
+[![Apache License 2.0](https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square)](LICENSE)
 [![ArcGIS Pro 3.7 实测通过](https://img.shields.io/badge/ArcGIS%20Pro-3.7%20实测通过-0079C1?style=flat-square)](docs/BENCHMARK.md)
 [![MCP 2026-07-28](https://img.shields.io/badge/MCP-2026--07--28-6E56CF?style=flat-square)](docs/SOTA-ARCHITECTURE.md)
 [![测试: 223 Node + 87 Python](https://img.shields.io/badge/测试-223%20Node%20%2B%2087%20Python-2EA043?style=flat-square)](docs/BENCHMARK.md)
@@ -16,7 +16,7 @@
 
 </div>
 
-> **私有仓库声明：** 本仓库目前处于私有状态、**暂不公开分发**。所有原创代码保留全部版权（[LICENSE](LICENSE)）；仓库内复用的开源组件继续遵循各自原始许可与归属声明（[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
+> 本项目采用 [Apache License 2.0](LICENSE)。[第三方组件](THIRD_PARTY_NOTICES.md)和单独标明许可的文件遵循各自条款。使用 ArcGIS Pro 及其扩展需另行取得许可。
 
 ---
 
@@ -122,9 +122,9 @@ node scripts/install-from-source.mjs --host codex
 4. 自动编译独立 UIA/WGC 兜底客户端并完成 `ArcGISAgentUIA.dll --probe` 探针验证；
 5. 自动在 `state/host-configs/` 生成可直接合并的 7 大宿主 MCP 配置片段。
 
-### 方式 B — 下载私有 Release 完整离线包（免装 Node / 免装 .NET SDK，含 3D 地质库）
-适合获授权的内部协作者，开箱即得全量体验（内置私有 Node 24 LTS、预编译 `v2.0.0` Add-in、UIA 客户端及 `LoopStructural 1.9.0` 三维地质 `python_libs`）：
-1. 从私有 Releases 下载 `ArcGIS-Pro-Agent-2.0.0-preview-win-x64.zip`，解压到可写目录；
+### 方式 B — 下载完整离线包（免装 Node / 免装 .NET SDK，含 3D 地质库）
+离线包内含独立的 Node 24 LTS、预编译的 `v2.0.0` Add-in、UIA 客户端和含 `LoopStructural 1.9.0` 的三维地质库。请查看所下载版本随附的许可。
+1. 从 [Releases](https://github.com/Nolanlaw/arcgis-pro-agent/releases) 下载 `ArcGIS-Pro-Agent-2.0.0-preview-win-x64.zip`，解压到可写目录；
 2. 保存并关闭 ArcGIS Pro，双击 **`安装.cmd`**；
 3. 重新打开 ArcGIS Pro 并双击 **`诊断.cmd`**（出现 `CONNECTED` 即表明 `v2.0.0` 实时桥接就绪）。
 
@@ -198,6 +198,6 @@ node scripts/bench/live_pro_gui_e2e.mjs
 
 ## 许可与声明
 
-- **原创代码版权**：专有许可 — **All Rights Reserved**（[LICENSE](LICENSE)）。本仓库为私有仓库，未经书面授权不得公开分发、修改衍生或用于商业托管服务。
+- 除另有标注外，项目原创代码和文档采用 [Apache License 2.0](LICENSE)。Copyright (c) 2026 Nolanlaw.
 - **第三方开源组件归属**：详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 及各组件目录内的原始许可（`vendor/arcgis-pro-mcp/LICENSE`、`src/modelbuilder_reuse/LICENSE`、`vendor/wgcsharp/LICENSE`、`vendor/python-ags4-component`、`vendor/lasio-component`）。
 - **独立性声明**：本项目为独立集成工程，与 Esri 官方无隶属或背书关系；使用者须自行持有合法的 ArcGIS Pro 及相关扩展模块许可。

@@ -8,7 +8,7 @@ const ROOT=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const outputIndex=process.argv.indexOf('--output');
 if(outputIndex<0||!process.argv[outputIndex+1])throw Error('Use --output <new task-owned package directory>');
 const output=path.resolve(process.argv[outputIndex+1]);
-const version=JSON.parse(await fs.readFile(path.join(ROOT,'package.json'),'utf8')).version;
+const {version,license}=JSON.parse(await fs.readFile(path.join(ROOT,'package.json'),'utf8'));
 const nativeIndex=process.argv.indexOf('--native');
 if(nativeIndex<0||!process.argv[nativeIndex+1])throw Error('Use --native <reviewed Pro connector esriAddinX>');
 const native=path.resolve(process.argv[nativeIndex+1]);
@@ -175,7 +175,7 @@ for(const name of [...usedPackages].sort()){
   licenses.push({name,version:metadata.version,license:metadata.license||'See retained notices',licenseFiles});
 }
 await put('licenses/dependencies.json',Buffer.from(JSON.stringify({node:assetDependencies.node,npm:licenses,python:{...Object.fromEntries(Object.entries(depsInfo).map(([name,value])=>[name,value.version])),...geologyDependencies}},null,2)));
-await put('package.json',Buffer.from(JSON.stringify({name:'arcgis-pro-agent',version,private:true,type:'module',engines:{node:'>=24'}},null,2)));
+await put('package.json',Buffer.from(JSON.stringify({name:'arcgis-pro-agent',version,license,private:true,type:'module',engines:{node:'>=24'}},null,2)));
 for(const [name,command] of [['安装.cmd','install'],['诊断.cmd','doctor'],['运行合成示例.cmd','demo'],['运行地质示例.cmd','geology-demo']]){
   const cmd='@echo off\r\nsetlocal\r\nchcp 65001 >nul\r\n"%~dp0runtime\\node.exe" "%~dp0app\\manager.mjs" '+command+' %*\r\nset "result=%ERRORLEVEL%"\r\npause\r\nexit /b %result%\r\n';
   await put(name,Buffer.from(cmd));

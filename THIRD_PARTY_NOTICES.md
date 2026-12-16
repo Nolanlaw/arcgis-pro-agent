@@ -1,16 +1,16 @@
 # 来源与许可
 
-本仓库保留实际复用源码及其归属；私有可见性不改变第三方软件自身的许可。
+除另有标注外，本项目原创代码和文档采用 [Apache License 2.0](LICENSE)。第三方组件保留各自的许可和版权声明。[水化学示例](examples/local-workflows/hydrochemistry.py)单独采用 `GPL-3.0-only`。
 
 ## 桥和 Pro 插件
 
 - 上游：[joshisman0925/arcgis-pro-mcp](https://github.com/joshisman0925/arcgis-pro-mcp)
 - 固定提交：`62806cb347a379ce4efb45ea6d47e3d8382855fa`
-- MIT 版权与许可全文保留在 `vendor/arcgis-pro-mcp/LICENSE`（打包分发时保留在 `licenses/arcgis-pro-mcp-LICENSE.txt`）；本仓库其余原创代码受根目录 `LICENSE`（All Rights Reserved）保护。
+- MIT 版权与许可全文保留在 `vendor/arcgis-pro-mcp/LICENSE`（打包分发时保留在 `licenses/arcgis-pro-mcp-LICENSE.txt`）。
 - 实际复用：Node 桥、工具定义、MCP facade、C# Named Pipe 插件与 SDK 操作。
 - 本地适配：Pro 3.7/.NET 10、实例与上下文检查、取消、CIM/通用 GP、持久化作业、ArcPy 工作流、安装器、诊断和核验入口。
 
-新增服务与业务实现以及已有本地钻孔导入/圆弧轨迹模块由本项目维护并在任务授权范围内收入私有仓库，不冒充上游原作者的新贡献。数据集授权与软件授权分别处理；本仓库没有附带真实业务数据。
+本项目维护新增服务、业务实现和本地钻孔导入、圆弧轨迹模块。数据集和软件分别授权。仓库未附带真实业务数据。
 
 ## 运行依赖
 
